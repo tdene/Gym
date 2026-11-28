@@ -226,9 +226,10 @@ class TokenCaptureConfig(BaseModel):
             raise ValueError("allow_system_suffix requires external_staging_backend=vllm_worker")
         # dynamo_worker is NeMo RL's vLLM engine behind Dynamo's frontend; the dialect measures through a chat call.
         if block.parent_resolution == "source_history" and (
-            not block.external_staging or block.external_staging_backend not in ("vllm_worker", "dynamo_worker")
+            not block.external_staging
+            or block.external_staging_backend not in ("vllm_worker", "megatron_worker", "dynamo_worker")
         ):
-            raise ValueError("parent_resolution=source_history requires external vLLM or Dynamo staging")
+            raise ValueError("parent_resolution=source_history requires external vLLM, Megatron or Dynamo staging")
         if block.external_staging and not block.enabled:
             raise ValueError("token_id_capture.external_staging requires token_id_capture.enabled")
         if block.external_staging_custody == "held" and not block.external_staging:

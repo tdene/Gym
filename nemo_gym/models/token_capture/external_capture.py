@@ -31,6 +31,7 @@ from nemo_gym.models.token_capture.replay import render_options_digest, replay_c
 from nemo_gym.models.token_capture.sink import (
     NG_CAPTURE_FIELD,
     NG_COMMIT_COORDS_FIELD,
+    NG_MESSAGE_ROLES_FIELD,
     CaptureContext,
     current_capture_context,
     mark_external_staging_committed,
@@ -531,6 +532,13 @@ class MegatronWorkerCaptureHandler(_BaseExternalCaptureHandler):
             request_payload["offload_params"] = offload_params
         if not isinstance(offload_params, dict):
             raise ValueError("Megatron offload_params must be an object")
+        if admission.mode == "candidate":
+            # The prompt preparer never sees the messages; their roles let it prove where the
+            # candidate's new suffix begins before it splices the parent's tokens.
+            roles = [message.get("role") for message in request_payload["messages"]]
+            if not all(isinstance(role, str) for role in roles):
+                raise ValueError("Megatron candidate admission requires a string role on every message")
+            offload_params[NG_MESSAGE_ROLES_FIELD] = roles
         offload_params[NG_CAPTURE_FIELD] = admission.model_dump(mode="json")
         # The worker stages the token delta itself, so Gym requests no token
         # echo (``return_tokenized_data``) on the HTTP path.

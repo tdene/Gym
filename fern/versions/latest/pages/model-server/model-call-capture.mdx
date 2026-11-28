@@ -99,9 +99,9 @@ revisions together: a missing proof is an error, not permission to assume an exa
 Direct roots retain replay evidence and framework safety checks so later calls can continue them.
 
 `token_id_capture.allow_system_suffix` defaults to `false` and requires `source_history` with
-`external_staging_backend: vllm_worker`. Dynamo staging supports source-history capture with this
-setting off; system-suffix admission is not enabled for that backend. Enable it only with a worker that
-checks that the full tokenized prompt starts with the separately rendered historical prefix
+`external_staging_backend: vllm_worker`. Dynamo and Megatron staging support source-history capture
+with this setting off; system-suffix admission is not enabled for those backends. Enable it only with
+a worker that checks that the full tokenized prompt starts with the separately rendered historical prefix
 before installing captured tokens. This permits appended system messages such as CLI budget
 updates. If the template moves the update ahead of the historical prefix, the worker must
 capture a new root (`worker_rooted`). Workers that only check message boundaries must leave
@@ -151,6 +151,10 @@ token_id_capture:
 This requires a framework worker implementing Gym's capture protocol; stock vLLM alone is insufficient.
 For NeMo RL's engines behind a Dynamo frontend, set `external_staging_backend: dynamo_worker` instead; see
 [Token capture through Dynamo](/main/model-server/vllm#token-capture-through-dynamo).
+For Megatron Inference, set `external_staging_backend: megatron_worker`. Its prompt preparer receives
+`offload_params` but not the messages, so a candidate admission also carries the roles of the converted
+messages, in order, as `offload_params.ng_message_roles`. A candidate whose message boundary the worker
+cannot prove from those roles becomes a new root, recorded as `worker_rooted`.
 Keep the usual per-agent capture opt-in or `all_agents: true`. `rebuild_response: false` preserves
 ordinary rollout output for framework reconstruction instead of Gym's single-chain rebuilding.
 

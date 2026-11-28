@@ -95,6 +95,8 @@ if TYPE_CHECKING:
 # response under ``NG_COMMIT_COORDS_FIELD``.
 NG_CAPTURE_FIELD = "ng_capture"
 NG_COMMIT_COORDS_FIELD = "ng_commit_coords"
+# A Megatron candidate admission also carries the engine-bound messages' roles, in order, under this field.
+NG_MESSAGE_ROLES_FIELD = "ng_message_roles"
 
 
 @dataclass

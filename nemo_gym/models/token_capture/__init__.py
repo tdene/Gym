@@ -118,6 +118,7 @@ if TYPE_CHECKING:
     from nemo_gym.models.token_capture.sink import (
         NG_CAPTURE_FIELD,
         NG_COMMIT_COORDS_FIELD,
+        NG_MESSAGE_ROLES_FIELD,
         CaptureContext,
         capture_engine_refusal,
         capture_health_snapshot,
@@ -161,6 +162,7 @@ _PUBLIC_API = {
     "LineageResolver": "protocols",
     "NG_CAPTURE_FIELD": "sink",
     "NG_COMMIT_COORDS_FIELD": "sink",
+    "NG_MESSAGE_ROLES_FIELD": "sink",
     "ParentResolutionStatus": "records",
     "RolloutLineage": "lineage",
     "RolloutRemovalPayload": "protocols",

@@ -18,8 +18,13 @@ from nemo_gym.models.token_capture.external_capture import (
 )
 from nemo_gym.models.token_capture.lineage import FileLineageStore, InMemoryLineageStore
 from nemo_gym.models.token_capture.records import IDENTITY_FIELDS, ModelRef
-from nemo_gym.models.token_capture.replay import replay_context
-from nemo_gym.models.token_capture.sink import CaptureContext, reset_token_sink, set_token_sink
+from nemo_gym.models.token_capture.replay import render_options_digest, replay_context, summarize_replay
+from nemo_gym.models.token_capture.sink import (
+    NG_MESSAGE_ROLES_FIELD,
+    CaptureContext,
+    reset_token_sink,
+    set_token_sink,
+)
 from nemo_gym.models.token_capture.staging.records import (
     INVALID_COMMIT_COORDS_REASON,
     WORKER_CAPTURE_FAILED_REASON,
@@ -51,6 +56,38 @@ def _root_context(store: InMemoryLineageStore) -> CaptureContext:
             mode="text",
         ),
     )
+
+
+# The engine-bound messages of a continuation whose candidate parent ``c0`` served the assistant turn.
+_CONTINUATION = [
+    {"role": "system", "content": "be brief"},
+    {"role": "user", "content": "go"},
+    {"role": "assistant", "content": "done"},
+    {"role": "user", "content": "next"},
+]
+
+
+def _candidate_context(store: InMemoryLineageStore) -> CaptureContext:
+    """Return a source-history context whose candidate admission proposes the held call ``c0`` as parent."""
+    context = _root_context(store)
+    context.parent_resolution_mode = "source_history"
+    context.request_items = copy.deepcopy(_CONTINUATION)
+    request_replay = replay_context(_CONTINUATION)
+    context.capture_admission = CaptureAdmission(
+        capture_key="rollout-1",
+        model_call_id="c1",
+        parent_call_id="c0",
+        prev_len=2,
+        mode="candidate",
+        staging_chain=["engine-c0"],
+        parent_custody="held",
+        request_replay=request_replay,
+        candidate_replay=summarize_replay(request_replay, item_count=3).model_copy(
+            update={"render_digest": render_options_digest({"messages": _CONTINUATION})}
+        ),
+        requires_empty_tool_content_equivalence=False,
+    )
+    return context
 
 
 def _transport_payload(**fields: Any) -> dict[str, Any]:
@@ -160,21 +197,48 @@ def test_vllm_handler_preserves_requested_top_logprobs(top_logprobs: int | None)
 
 
 @pytest.mark.parametrize(
-    ("request_payload", "error"),
+    ("candidate", "request_payload", "error"),
     [
-        ({"n": 2}, "requires n=1"),
-        ({"offload_params": []}, "offload_params must be an object"),
+        (False, {"n": 2}, "requires n=1"),
+        (False, {"offload_params": []}, "offload_params must be an object"),
+        (True, {"messages": [*_CONTINUATION[:-1], {"content": "next"}]}, "string role on every message"),
     ],
 )
-def test_megatron_handler_rejects_invalid_request_contract(request_payload: dict[str, Any], error: str) -> None:
+def test_megatron_handler_rejects_invalid_request_contract(
+    candidate: bool, request_payload: dict[str, Any], error: str
+) -> None:
     store = InMemoryLineageStore()
-    context = _root_context(store)
+    context = _candidate_context(store) if candidate else _root_context(store)
     token = set_token_sink(context)
     try:
         with pytest.raises(ValueError, match=error):
             MegatronWorkerCaptureHandler().prepare_request(request_payload)
     finally:
         reset_token_sink(token)
+
+
+@pytest.mark.parametrize("mode", ["text", "token_in", "candidate"])
+def test_megatron_handler_sends_message_roles_only_with_a_candidate(mode: str) -> None:
+    context = _candidate_context(InMemoryLineageStore())
+    if mode != "candidate":
+        # Fingerprint resolution admits the same request as a root or as a token_in continuation of c0.
+        context.parent_resolution_mode = "fingerprint"
+        parent = {"parent_call_id": "c0", "prev_len": 2, "staging_chain": ["engine-c0"], "parent_custody": "held"}
+        context.capture_admission = CaptureAdmission(
+            capture_key="rollout-1", model_call_id="c1", mode=mode, **(parent if mode == "token_in" else {})
+        )
+    token = set_token_sink(context)
+    try:
+        payload = MegatronWorkerCaptureHandler().prepare_request({"messages": copy.deepcopy(_CONTINUATION)})
+    finally:
+        reset_token_sink(token)
+
+    offload_params = payload["offload_params"]
+    assert offload_params["ng_capture"]["mode"] == mode
+    if mode == "candidate":
+        assert offload_params[NG_MESSAGE_ROLES_FIELD] == ["system", "user", "assistant", "user"]
+    else:
+        assert NG_MESSAGE_ROLES_FIELD not in offload_params
 
 
 @pytest.mark.parametrize(
@@ -226,18 +290,20 @@ def _staged_coords(**overrides: Any) -> dict[str, Any]:
     return CommitCoords(**kwargs).model_dump(mode="json")
 
 
-def _held_coords() -> dict[str, Any]:
-    """Return the ids-and-lengths acknowledgement of a worker that keeps and joins its own tokens."""
-    return CommitCoords(
-        capture_key="rollout-1",
-        model_call_id="c1",
-        prev_len=0,
-        weight_version=7,
-        delta_len=3,
-        cum_len=3,
-        disposition="held",
-        staging_key="engine-uid",
-    ).model_dump(mode="json")
+def _held_coords(**overrides: Any) -> dict[str, Any]:
+    """Return the ids-and-lengths acknowledgement of a worker that keeps and joins its own tokens, with overrides."""
+    kwargs: dict[str, Any] = {
+        "capture_key": "rollout-1",
+        "model_call_id": "c1",
+        "prev_len": 0,
+        "weight_version": 7,
+        "delta_len": 3,
+        "cum_len": 3,
+        "disposition": "held",
+        "staging_key": "engine-uid",
+    }
+    kwargs.update(overrides)
+    return CommitCoords(**kwargs).model_dump(mode="json")
 
 
 @HANDLER_CLASSES
@@ -300,6 +366,10 @@ class _FinalizeCase:
     drop_response_id: bool = False
     # The custody the model server is configured to accept (``external_staging_custody``).
     custody: str = "staged"
+    # Whether the call was admitted as a source-history candidate (``_candidate_context``) instead of a root.
+    candidate: bool = False
+    # The root reason a committed row records.
+    root_reason: str | None = None
 
 
 _FINALIZE_CASES = {
@@ -307,6 +377,27 @@ _FINALIZE_CASES = {
     "held": _FinalizeCase(coords_payload=_held_coords(), expected_failure=None, custody="held"),
     # A held receipt is unverifiable, so a server configured for staged custody refuses it.
     "held-not-configured": _FinalizeCase(coords_payload=_held_coords(), expected_failure=INVALID_COMMIT_COORDS_REASON),
+    "held-candidate-accepted": _FinalizeCase(
+        coords_payload=_held_coords(parent_call_id="c0", prev_len=2, cum_len=5),
+        expected_failure=None,
+        custody="held",
+        candidate=True,
+    ),
+    # The worker could not prove the candidate's message boundary, so it rooted the call itself.
+    "held-candidate-worker-rooted": _FinalizeCase(
+        coords_payload=_held_coords(),
+        expected_failure=None,
+        custody="held",
+        candidate=True,
+        root_reason="worker_rooted",
+    ),
+    # A worker may continue the candidate or root the call, never continue another parent.
+    "held-candidate-divergent-parent": _FinalizeCase(
+        coords_payload=_held_coords(parent_call_id="c9", prev_len=2, cum_len=5),
+        expected_failure=INVALID_COMMIT_COORDS_REASON,
+        custody="held",
+        candidate=True,
+    ),
     # ``drop_response_id`` is deliberately False: finalization returns at the
     # missing-coordinates branch before the envelope id is ever inspected.
     "missing-coordinates": _FinalizeCase(
@@ -390,7 +481,7 @@ async def _prepare_and_finalize(handler, context: CaptureContext, payload: dict[
 async def test_handler_finalization_updates_lineage_and_cleans_transport(handler_cls, case: _FinalizeCase) -> None:
     handler = handler_cls()
     store = InMemoryLineageStore()
-    context = _root_context(store)
+    context = _candidate_context(store) if case.candidate else _root_context(store)
     context.custody = case.custody
     payload = _transport_payload()
     if case.coords_payload is not None:
@@ -414,6 +505,8 @@ async def test_handler_finalization_updates_lineage_and_cleans_transport(handler
             assert record["chain_hash"] == "2" * 64
             assert record["cumulative_hash"] == "3" * 64
         assert record["response_id"] == "request-1"
+        assert record["parent_call_id"] == case.coords_payload["parent_call_id"]
+        assert record["root_reason"] == case.root_reason
         _assert_transport_fields_stripped(payload)
     else:
         _assert_poisoned(manifest, context, payload, case.expected_failure)
@@ -424,7 +517,7 @@ async def test_handler_finalization_updates_lineage_and_cleans_transport(handler
 @pytest.mark.parametrize("case", list(_FINALIZE_CASES.values()), ids=list(_FINALIZE_CASES))
 async def test_handler_writes_the_call_identity_on_the_row_it_leaves(handler_cls, case: _FinalizeCase) -> None:
     store = InMemoryLineageStore()
-    context = _root_context(store)
+    context = _candidate_context(store) if case.candidate else _root_context(store)
     context.custody = case.custody
     context.agent_instance = "judge.1"
     context.model_ref = ModelRef(name="policy")

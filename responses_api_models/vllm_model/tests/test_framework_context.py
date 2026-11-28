@@ -27,10 +27,17 @@ from nemo_gym.models import (
     is_responses_lifecycle_chunk,
 )
 from nemo_gym.models.model_call_capture import _CaptureMiddleware, _reconstruct_streamed_response
-from nemo_gym.models.token_capture import CAPTURE_REFUSAL_HEADER, NG_CAPTURE_FIELD, NG_COMMIT_COORDS_FIELD
+from nemo_gym.models.token_capture import (
+    CAPTURE_REFUSAL_HEADER,
+    NG_CAPTURE_FIELD,
+    NG_COMMIT_COORDS_FIELD,
+    NG_MESSAGE_ROLES_FIELD,
+)
+from nemo_gym.models.token_capture.harness_notes.opencode import OPENCODE_MAX_STEPS_PROMPT
 from nemo_gym.models.token_capture.staging import (
     INVALID_COMMIT_COORDS_REASON,
     CaptureAdmission,
+    CommitCoords,
     RolloutManifest,
     RolloutTokenCapture,
     StageResult,
@@ -96,12 +103,16 @@ def make_capture_harness(
     checkpoint=False,
     stream_keepalive_s=None,
     dynamo=False,
+    megatron=False,
     custom_tool_strategy="passthrough",
 ):
     """Allow paired RL tests to inject their staging transport and prefix reader.
 
     ``dynamo`` serves the policy through the Dynamo dialect: the worker reads NeMo RL's fields from the
     ``nemo_rl:gym:`` annotation and answers in ``nvext.nemo_rl``, as NeMo RL's engine behind Dynamo does.
+    ``megatron`` serves it through a Megatron worker: the worker reads Gym's fields from ``offload_params``, keeps
+    the tokens it generates, answers with held receipts, and continues a candidate only where the message roles
+    prove the cut (``_roles_prove_cut``).
     """
     sink = sink if sink is not None else MemoryStagingSink()
     fetch_prefix = fetch_prefix if fetch_prefix is not None else sink.prefix
@@ -121,6 +132,8 @@ def make_capture_harness(
         config["checkpoint"] = {"enabled": True, "control_auth_token": "test-control"}
     if dynamo:
         config["token_id_capture"]["external_staging_backend"] = "dynamo_worker"
+    if megatron:
+        config["token_id_capture"].update(external_staging_backend="megatron_worker", external_staging_custody="held")
     monkeypatch.setenv("NEMO_GYM_TOKEN_CAPTURE_CONTROL_TOKEN", "test-control")
     monkeypatch.setattr(nemo_gym.client.server_client, "get_global_config_dict", lambda: config)
     model = VLLMModel(
@@ -152,7 +165,7 @@ def make_capture_harness(
     async def worker(client, *, _resend_after_disconnect=True, _headers=None, **body):
         # A real client survives request-scoped model_copy; only its backend is replaced.
         index = len(harness.worker_calls) + 1
-        fields = _dynamo_gym_extras(body) if dynamo else body
+        fields = _dynamo_gym_extras(body) if dynamo else body.get("offload_params", {}) if megatron else body
         payload = {
             "id": f"chatcmpl-{index}",
             "created": 0,
@@ -171,6 +184,25 @@ def make_capture_harness(
         harness.worker_calls.append((admission, _resend_after_disconnect))
         if reasoning:
             payload["choices"][0]["message"]["reasoning"] = f"reasoning {index}"
+        if admission is not None and megatron:
+            continued = admission.mode == "token_in" or (
+                admission.mode == "candidate" and _roles_prove_cut(admission, fields[NG_MESSAGE_ROLES_FIELD])
+            )
+            prev_len = admission.prev_len if continued else 0
+            coords = CommitCoords(
+                capture_key=admission.capture_key,
+                model_call_id=admission.model_call_id,
+                parent_call_id=admission.parent_call_id if continued else None,
+                prev_len=prev_len,
+                delta_len=2,
+                cum_len=prev_len + 2,
+                weight_version=7,
+                disposition="held",
+                staging_key=f"engine-{index}",
+            )
+            if not harness.omit_coords:
+                payload[NG_COMMIT_COORDS_FIELD] = coords.model_dump(mode="json")
+            return payload
         if admission is not None:
             # Deterministic full prompts stand in for the model renderer in Gym-only tests.
             decision = decide_input(admission, messages=body["messages"]) if decide_input else None
@@ -232,6 +264,16 @@ def make_capture_harness(
         NeMoGymAsyncOpenAI, "create_chat_completion", worker_through_transport if transport_failure else worker
     )
     return harness
+
+
+def _roles_prove_cut(admission, roles):
+    """Whether the engine-bound roles end with the candidate's new source items, right after an assistant message.
+
+    That message ends the candidate's own turn, where a Megatron worker cuts the prompt to splice its held tokens.
+    """
+    suffix = [item.role for item in admission.request_replay.items[admission.candidate_replay.item_count :]]
+    cut = len(roles) - len(suffix)
+    return cut > 0 and roles[cut - 1] == "assistant" and roles[cut:] == suffix
 
 
 def _dynamo_gym_extras(body):
@@ -1774,3 +1816,44 @@ def test_system_suffix_requires_worker_opt_in(monkeypatch, tmp_path, allow_syste
     assert admission.mode == ("candidate" if allow_system_suffix else "text")
     assert admission.parent_call_id == (parent.model_call_id if allow_system_suffix else None)
     assert admission.root_reason == (None if allow_system_suffix else "non_user_suffix")
+
+
+def test_megatron_worker_continues_a_candidate_only_where_the_message_roles_prove_the_cut(monkeypatch, tmp_path):
+    harness = make_capture_harness(monkeypatch, tmp_path, megatron=True)
+    worker = NeMoGymAsyncOpenAI.create_chat_completion
+    roles = []
+
+    async def recording_worker(client, **body):
+        roles.append(body["offload_params"].get(NG_MESSAGE_ROLES_FIELD))
+        return await worker(client, **body)
+
+    monkeypatch.setattr(NeMoGymAsyncOpenAI, "create_chat_completion", recording_worker)
+    path = "/ng-rollout/attempt/training-token-capture/v1/chat/completions"
+    history = [{"role": "user", "content": "question"}]
+    for index, note in enumerate([False, False, True, False]):
+        # At its step limit the harness ends one request with a note in the model's name, which Gym forwards as a
+        # user message and leaves out of the source history, so the roles cannot prove that candidate's cut.
+        note_messages = [{"role": "assistant", "content": OPENCODE_MAX_STEPS_PROMPT}] if note else []
+        served = assert_clean(harness.client.post(path, json={"messages": history + note_messages}))
+        history += [
+            {"role": "assistant", "content": served["choices"][0]["message"]["content"]},
+            {"role": "user", "content": f"turn {index}"},
+        ]
+
+    manifest = harness.manifest("attempt")
+    assert not manifest.failures and not manifest.pending_call_ids
+    first, continued, rooted, after_root = manifest.records
+    assert [admission.mode for admission, _ in harness.worker_calls] == ["text", "candidate", "candidate", "candidate"]
+    assert roles == [
+        None,
+        ["user", "assistant", "user"],
+        ["user", "assistant", "user", "assistant", "user", "user"],
+        ["user", "assistant", "user", "assistant", "user", "assistant", "user"],
+    ]
+    assert all(record.custody == "held" and record.chain_hash is None for record in manifest.records)
+    assert (continued.parent_call_id, continued.prev_len) == (first.model_call_id, first.cum_len)
+    assert harness.worker_calls[2][0].parent_call_id == continued.model_call_id
+    assert (rooted.parent_call_id, rooted.root_reason) == (None, "worker_rooted")
+    # The call the worker rooted anchors the next chain.
+    assert harness.worker_calls[3][0].staging_chain == [rooted.staging_key]
+    assert (after_root.parent_call_id, after_root.prev_len) == (rooted.model_call_id, rooted.cum_len)

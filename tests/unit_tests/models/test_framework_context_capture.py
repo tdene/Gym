@@ -4,13 +4,15 @@
 """The gateway selects source-compatible parents and preserves root capture."""
 
 import asyncio
+from dataclasses import dataclass
 
 import pytest
 
-from nemo_gym.models.token_capture.external_capture import VLLMWorkerCaptureHandler
+from nemo_gym.models.token_capture.external_capture import MegatronWorkerCaptureHandler, VLLMWorkerCaptureHandler
 from nemo_gym.models.token_capture.lineage import FileLineageStore, InMemoryLineageStore
 from nemo_gym.models.token_capture.replay import replay_context, summarize_replay
 from nemo_gym.models.token_capture.sink import (
+    NG_MESSAGE_ROLES_FIELD,
     CaptureContext,
     register_call_intent,
     reset_token_sink,
@@ -18,7 +20,7 @@ from nemo_gym.models.token_capture.sink import (
     set_token_sink,
 )
 from nemo_gym.models.token_capture.staging.records import CaptureAdmission
-from tests.unit_tests.models.test_external_capture_handlers import _staged_coords
+from tests.unit_tests.models.test_external_capture_handlers import _held_coords, _staged_coords
 
 
 @pytest.fixture(params=["memory", "file"])
@@ -26,7 +28,28 @@ def ledger(request, tmp_path):
     return InMemoryLineageStore() if request.param == "memory" else FileLineageStore(tmp_path)
 
 
-async def _serve(ledger, call_id, items, *, ordinary=False, splice=False, started=None, finish=None, model="model"):
+@dataclass(frozen=True)
+class _Worker:
+    """A backend's capture handler and the receipt its worker answers with."""
+
+    handler: type
+    custody: str
+
+    def coords(self, **fields):
+        return (_held_coords if self.custody == "held" else _staged_coords)(**fields)
+
+
+@pytest.fixture(
+    params=[_Worker(VLLMWorkerCaptureHandler, "staged"), _Worker(MegatronWorkerCaptureHandler, "held")],
+    ids=["vllm-staged", "megatron-held"],
+)
+def worker(request):
+    return request.param
+
+
+async def _serve(
+    ledger, worker, call_id, items, *, ordinary=False, splice=False, started=None, finish=None, model="model"
+):
     context = CaptureContext(
         capture_key="rollout-1",
         model_call_id=call_id,
@@ -34,9 +57,10 @@ async def _serve(ledger, call_id, items, *, ordinary=False, splice=False, starte
         lineage_store=ledger,
         external_staging=True,
         parent_resolution_mode="source_history",
+        custody=worker.custody,
     )
     token = set_token_sink(context)
-    handler = VLLMWorkerCaptureHandler()
+    handler = worker.handler()
     try:
         await resolve_parent(items)
         candidate = context.capture_admission
@@ -61,7 +85,7 @@ async def _serve(ledger, call_id, items, *, ordinary=False, splice=False, starte
             coords.update(
                 parent_call_id=candidate.parent_call_id, prev_len=candidate.prev_len, cum_len=candidate.prev_len + 3
             )
-        handler.prepare_response({"ng_commit_coords": _staged_coords(**coords)})
+        handler.prepare_response({"ng_commit_coords": worker.coords(**coords)})
         await handler.finalize_response(
             {
                 "id": f"response-{call_id}",
@@ -75,9 +99,9 @@ async def _serve(ledger, call_id, items, *, ordinary=False, splice=False, starte
         reset_token_sink(token)
 
 
-async def test_source_rewrite_roots_without_candidate_and_keeps_source_evidence(ledger):
-    await _serve(ledger, "c1", [{"role": "user", "content": "old question"}])
-    context, admission = await _serve(ledger, "c2", [{"role": "user", "content": "compacted summary"}])
+async def test_source_rewrite_roots_without_candidate_and_keeps_source_evidence(ledger, worker):
+    await _serve(ledger, worker, "c1", [{"role": "user", "content": "old question"}])
+    context, admission = await _serve(ledger, worker, "c2", [{"role": "user", "content": "compacted summary"}])
     assert admission.mode == "text"
     assert admission.root_reason == "no_prefix_match"
     assert admission.parent_call_id is None
@@ -95,6 +119,7 @@ async def test_source_rewrite_roots_without_candidate_and_keeps_source_evidence(
     # A continuation must name only c2's new root.
     _, next_admission = await _serve(
         ledger,
+        worker,
         "c3",
         [
             {"role": "user", "content": "compacted summary"},
@@ -107,14 +132,14 @@ async def test_source_rewrite_roots_without_candidate_and_keeps_source_evidence(
 
 
 @pytest.mark.parametrize("role", ["system", "developer", "assistant", "user"])
-async def test_root_reason_distinguishes_source_boundary_and_worker_decision(ledger, role):
+async def test_root_reason_distinguishes_source_boundary_and_worker_decision(ledger, worker, role):
     history = [{"role": "user", "content": "question"}]
-    await _serve(ledger, "a", history)
+    await _serve(ledger, worker, "a", history)
     history += [
         {"role": "assistant", "content": [{"type": "output_text", "text": "answer"}]},
         {"role": role, "content": "reminder"},
     ]
-    _, admission = await _serve(ledger, "b", history)
+    _, admission = await _serve(ledger, worker, "b", history)
     if role == "user":
         # A source candidate is only a proposal; the worker can start a root.
         assert admission.mode == "candidate" and admission.root_reason is None
@@ -129,23 +154,24 @@ async def test_root_reason_distinguishes_source_boundary_and_worker_decision(led
         await reopened.close()
 
 
-async def test_render_change_root_reason_is_persisted(ledger):
+async def test_render_change_root_reason_is_persisted(ledger, worker):
     history = [{"role": "user", "content": "question"}]
-    await _serve(ledger, "a", history)
+    await _serve(ledger, worker, "a", history)
     history += [
         {"role": "assistant", "content": [{"type": "output_text", "text": "answer"}]},
         {"role": "user", "content": "continue"},
     ]
-    context, proposed = await _serve(ledger, "b", history, model="different")
+    context, proposed = await _serve(ledger, worker, "b", history, model="different")
     assert proposed.mode == "candidate"
     assert context.capture_admission.mode == "text"
     assert (await ledger.manifest("rollout-1"))["records"][-1]["root_reason"] == "render_options_changed"
 
 
-async def test_ordinary_admission_still_rejects_different_worker_parent(ledger):
-    await _serve(ledger, "c1", [{"role": "user", "content": "question"}])
+async def test_ordinary_admission_still_rejects_different_worker_parent(ledger, worker):
+    await _serve(ledger, worker, "c1", [{"role": "user", "content": "question"}])
     context, _ = await _serve(
         ledger,
+        worker,
         "c2",
         [
             {"role": "user", "content": "question"},
@@ -158,14 +184,15 @@ async def test_ordinary_admission_still_rejects_different_worker_parent(ledger):
     assert (await ledger.manifest("rollout-1"))["failures"]
 
 
-async def test_failed_capture_does_not_block_other_roots_or_healthy_continuations(ledger):
-    await _serve(ledger, "accepted", [{"role": "user", "content": "question"}])
+async def test_failed_capture_does_not_block_other_roots_or_healthy_continuations(ledger, worker):
+    await _serve(ledger, worker, "accepted", [{"role": "user", "content": "question"}])
     await ledger.begin_call("rollout-1", "missing")
     await ledger.record_failure("rollout-1", "missing", "uncommitted_call")
-    context, root = await _serve(ledger, "independent", [{"role": "user", "content": "other task"}])
+    context, root = await _serve(ledger, worker, "independent", [{"role": "user", "content": "other task"}])
     assert context.committed and root.mode == "text" and root.parent_call_id is None
     context, candidate = await _serve(
         ledger,
+        worker,
         "continuation",
         [
             {"role": "user", "content": "question"},
@@ -284,10 +311,10 @@ async def test_commit_resolves_its_intent(ledger):
 
 
 @pytest.mark.parametrize("raced", [False, True])
-async def test_selected_candidate_survives_an_unrelated_commit(ledger, raced):
+async def test_selected_candidate_survives_an_unrelated_commit(ledger, worker, raced):
     items = [{"role": "user", "content": "question"}]
-    await _serve(ledger, "accepted", items)
-    await _serve(ledger, "rejected", [{"role": "user", "content": "another branch"}])
+    await _serve(ledger, worker, "accepted", items)
+    await _serve(ledger, worker, "rejected", [{"role": "user", "content": "another branch"}])
     context = CaptureContext(
         capture_key="rollout-1",
         model_call_id="next",
@@ -308,15 +335,15 @@ async def test_selected_candidate_survives_an_unrelated_commit(ledger, raced):
         assert context.capture_admission.parent_call_id == "accepted"
         assert context.capture_admission.staging_chain == ["rollout-1/accepted"]
         if raced:
-            await _serve(ledger, "racing-commit", items)
+            await _serve(ledger, worker, "racing-commit", items)
         await register_call_intent()
         assert (await ledger.manifest("rollout-1"))["pending_call_ids"] == ["next"]
     finally:
         reset_token_sink(token)
 
 
-async def test_candidate_lookup_is_scoped_to_this_attempt(ledger):
-    await _serve(ledger, "accepted", [{"role": "user", "content": "question"}])
+async def test_candidate_lookup_is_scoped_to_this_attempt(ledger, worker):
+    await _serve(ledger, worker, "accepted", [{"role": "user", "content": "question"}])
     context = CaptureContext(
         capture_key="other-attempt",
         model_call_id="next",
@@ -335,7 +362,7 @@ async def test_candidate_lookup_is_scoped_to_this_attempt(ledger):
 
 
 @pytest.mark.parametrize("ambiguous", [False, True])
-async def test_empty_tool_content_candidate_is_not_just_latest_call(ledger, ambiguous):
+async def test_empty_tool_content_candidate_is_not_just_latest_call(ledger, worker, ambiguous):
     history = [
         {"role": "user", "content": "task"},
         {
@@ -345,8 +372,8 @@ async def test_empty_tool_content_candidate_is_not_just_latest_call(ledger, ambi
         },
         {"role": "tool", "tool_call_id": "call", "content": "checked"},
     ]
-    await _serve(ledger, "accepted", history)
-    await _serve(ledger, "other", history if ambiguous else [{"role": "user", "content": "other task"}])
+    await _serve(ledger, worker, "accepted", history)
+    await _serve(ledger, worker, "other", history if ambiguous else [{"role": "user", "content": "other task"}])
     echoed = [
         history[0],
         {**history[1], "content": ""},
@@ -379,9 +406,9 @@ async def test_empty_tool_content_candidate_is_not_just_latest_call(ledger, ambi
 
 @pytest.mark.parametrize("first", ["b", "c"])
 @pytest.mark.parametrize("splice", [False, True])
-async def test_concurrent_calls_finish_after_admissions_close(ledger, first, splice):
+async def test_concurrent_calls_finish_after_admissions_close(ledger, worker, first, splice):
     history = [{"role": "user", "content": "task"}]
-    await _serve(ledger, "a", history)
+    await _serve(ledger, worker, "a", history)
     continuation = history + [
         {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "answer"}]},
         {"role": "user", "content": "continue"},
@@ -392,7 +419,15 @@ async def test_concurrent_calls_finish_after_admissions_close(ledger, first, spl
     finishes = {name: asyncio.Event() for name in prompts}
     tasks = {
         name: asyncio.create_task(
-            _serve(ledger, name, prompt, splice=(name == "b" or splice), started=starts[name], finish=finishes[name])
+            _serve(
+                ledger,
+                worker,
+                name,
+                prompt,
+                splice=(name == "b" or splice),
+                started=starts[name],
+                finish=finishes[name],
+            )
         )
         for name, prompt in prompts.items()
     }
@@ -420,15 +455,15 @@ async def test_concurrent_calls_finish_after_admissions_close(ledger, first, spl
         await asyncio.gather(*tasks.values(), return_exceptions=True)
 
 
-async def test_continuation_rebuilds_full_staging_chain(ledger):
+async def test_continuation_rebuilds_full_staging_chain(ledger, worker):
     history = [{"role": "user", "content": "task"}]
-    await _serve(ledger, "a", history)
+    await _serve(ledger, worker, "a", history)
     for name, expected in (("b", ["rollout-1/a"]), ("c", ["rollout-1/a", "rollout-1/b"])):
         history += [
             {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "answer"}]},
             {"role": "user", "content": "more"},
         ]
-        _, candidate = await _serve(ledger, name, history, splice=True)
+        _, candidate = await _serve(ledger, worker, name, history, splice=True)
         assert candidate.staging_chain == expected
 
 
@@ -475,7 +510,7 @@ async def test_close_racing_begin_has_no_unaccounted_dispatch(ledger):
         "render",
     ],
 )
-async def test_source_and_effective_options_choose_root_or_proven_candidate(ledger, edit):
+async def test_source_and_effective_options_choose_root_or_proven_candidate(ledger, worker, edit):
     from copy import deepcopy
 
     history = [
@@ -494,7 +529,7 @@ async def test_source_and_effective_options_choose_root_or_proven_candidate(ledg
         history[empty_index].pop("tool_calls", None)
     if edit == "empty_null":
         history[1]["content"] = ""
-    await _serve(ledger, "a", history)
+    await _serve(ledger, worker, "a", history)
     current = deepcopy(history) + [
         {"role": "assistant", "content": [{"type": "output_text", "text": "answer"}]},
         {"role": "user", "content": "continue"},
@@ -538,7 +573,7 @@ async def test_source_and_effective_options_choose_root_or_proven_candidate(ledg
     token = set_token_sink(context)
     try:
         await resolve_parent(current)
-        payload = VLLMWorkerCaptureHandler().prepare_request(
+        payload = worker.handler().prepare_request(
             {
                 "model": "different" if edit == "render" else "model",
                 "messages": current,
@@ -565,12 +600,17 @@ async def test_source_and_effective_options_choose_root_or_proven_candidate(ledg
         assert context.parent_staging_chain == admission.staging_chain
         assert admission.request_replay.render_digest is not None
         assert "required_prefix_token_ids" not in payload
+        if worker.handler is MegatronWorkerCaptureHandler:
+            # Only a candidate that survives the render check carries the roles the worker proves its cut with.
+            assert payload["offload_params"].get(NG_MESSAGE_ROLES_FIELD) == (
+                [message["role"] for message in current] if matched else None
+            )
     finally:
         reset_token_sink(token)
 
 
 @pytest.mark.parametrize("option", ["truncate_prompt_tokens", "continue_final_message"])
-async def test_framework_direct_root_keeps_unsupported_option_guard(ledger, option):
+async def test_framework_direct_root_keeps_unsupported_option_guard(ledger, worker, option):
     context = CaptureContext(
         capture_key="rollout-1",
         model_call_id="root",
@@ -584,15 +624,15 @@ async def test_framework_direct_root_keeps_unsupported_option_guard(ledger, opti
         await resolve_parent([{"role": "user", "content": "fresh"}])
         assert context.capture_admission.mode == "text"
         with pytest.raises(ValueError, match="without truncation or assistant prefill"):
-            VLLMWorkerCaptureHandler().prepare_request({"model": "model", option: 1})
+            worker.handler().prepare_request({"model": "model", option: 1})
     finally:
         reset_token_sink(token)
 
 
 @pytest.mark.parametrize("continuation", [False, True])
-async def test_framework_ack_cannot_change_the_admitted_parent(ledger, continuation):
+async def test_framework_ack_cannot_change_the_admitted_parent(ledger, worker, continuation):
     items = [{"role": "user", "content": "question"}]
-    await _serve(ledger, "a", items)
+    await _serve(ledger, worker, "a", items)
     if continuation:
         items += [
             {"role": "assistant", "content": [{"type": "output_text", "text": "answer"}]},
@@ -605,16 +645,17 @@ async def test_framework_ack_cannot_change_the_admitted_parent(ledger, continuat
         lineage_store=ledger,
         external_staging=True,
         parent_resolution_mode="source_history",
+        custody=worker.custody,
     )
     token = set_token_sink(context)
     try:
         await resolve_parent(items)
         await register_call_intent()
-        handler = VLLMWorkerCaptureHandler()
+        handler = worker.handler()
         handler.prepare_request({"model": "model", "messages": items})
         handler.prepare_response(
             {
-                "ng_commit_coords": _staged_coords(
+                "ng_commit_coords": worker.coords(
                     model_call_id="b",
                     parent_call_id="unrelated",
                     prev_len=3,
@@ -638,7 +679,7 @@ def test_system_suffix_opt_in_requires_source_history():
         TokenCaptureConfig(token_id_capture={"allow_system_suffix": True})
 
 
-@pytest.mark.parametrize("backend", ["vllm_worker", "dynamo_worker"])
+@pytest.mark.parametrize("backend", ["vllm_worker", "megatron_worker", "dynamo_worker"])
 @pytest.mark.parametrize("allow_system_suffix", [False, True])
 def test_system_suffix_opt_in_requires_verified_worker(backend: str, allow_system_suffix: bool) -> None:
     from nemo_gym.models.token_capture.config import TokenCaptureConfig

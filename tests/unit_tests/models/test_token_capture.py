@@ -1105,25 +1105,20 @@ def test_held_custody_requires_external_staging():
     assert TokenCaptureConfig().token_id_capture.external_staging_custody == "staged"
 
 
+@pytest.mark.parametrize("backend", ["vllm_worker", "megatron_worker", "dynamo_worker"])
 @pytest.mark.parametrize("mode", ["fingerprint", "source_history"])
-def test_parent_resolution_modes(mode):
+def test_parent_resolution_modes(mode, backend):
     config = TokenCaptureConfig.model_validate(
-        _block(external_staging=True, rebuild_response=False, parent_resolution=mode)
+        _block(external_staging=True, external_staging_backend=backend, rebuild_response=False, parent_resolution=mode)
     )
     assert config.token_id_capture.parent_resolution == mode
     assert TokenCaptureConfig().token_id_capture.parent_resolution == "fingerprint"
 
 
-@pytest.mark.parametrize("staging,backend", [(False, "vllm_worker"), (True, "megatron_worker")])
-def test_source_history_requires_external_vllm_staging(staging, backend):
-    with pytest.raises(ValueError, match="source_history requires external vLLM or Dynamo staging"):
+def test_source_history_requires_external_staging():
+    with pytest.raises(ValueError, match="source_history requires external vLLM, Megatron or Dynamo staging"):
         TokenCaptureConfig.model_validate(
-            _block(
-                external_staging=staging,
-                external_staging_backend=backend,
-                rebuild_response=False,
-                parent_resolution="source_history",
-            )
+            _block(external_staging=False, rebuild_response=False, parent_resolution="source_history")
         )
 
 
