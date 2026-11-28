@@ -97,6 +97,8 @@ NG_CAPTURE_FIELD = "ng_capture"
 NG_COMMIT_COORDS_FIELD = "ng_commit_coords"
 # A Megatron candidate admission also carries the engine-bound messages' roles, in order, under this field.
 NG_MESSAGE_ROLES_FIELD = "ng_message_roles"
+# Next to the roles: how many messages that end the engine-bound list are harness notes, which have no source item.
+NG_TRAILING_NOTE_MESSAGES_FIELD = "ng_trailing_note_messages"
 
 
 @dataclass
@@ -153,6 +155,9 @@ class CaptureContext:
     # ``resolve_parent`` so the commit hook can publish the ledger row with
     # the exact representation the next request will echo.
     request_items: list[dict] | None = None
+    # How many engine-bound messages at the end are harness notes: the model server replaces the harness's trailing
+    # assistant note with a ``user`` message and leaves it out of ``request_items`` (see ``harness_notes``).
+    trailing_note_messages: int = 0
     # Retain the worker acknowledgement privately until API conversion finishes.
     external_commit_coords: dict[str, Any] | None = None
     # A normal worker completion was received, even if its acknowledgement is

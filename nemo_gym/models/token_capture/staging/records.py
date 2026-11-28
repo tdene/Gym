@@ -76,6 +76,8 @@ Identifier = Annotated[StrictStr, Field(min_length=1)]
 NonNegativeInt = Annotated[StrictInt, Field(ge=0)]
 PositiveInt = Annotated[StrictInt, Field(ge=1)]
 DigestHex = Annotated[StrictStr, Field(pattern=r"^[0-9a-f]{64}$")]
+# A worker's digest of one call's whole prompt token sequence, in the worker's own hash; Gym never recomputes it.
+PromptDigestHex = Annotated[StrictStr, Field(pattern=r"^[0-9a-f]{16,128}$")]
 
 
 class OutputValidationText(TypedDict, total=False):
@@ -563,6 +565,9 @@ class CommitCoords(_RolloutIdAlias, _DigestWireModel):
     staging_key: Identifier | None = None
     chain_hash: DigestHex | None = None
     cumulative_hash: DigestHex | None = None
+    # Equal on two calls exactly when their prompts, everything the engine ran before the first generated token,
+    # are token-identical. Stored on the call's ledger row; it enters no digest and no verification.
+    prompt_digest: PromptDigestHex | None = None
 
     @model_validator(mode="after")
     def _validate_disposition(self) -> Self:
@@ -589,7 +594,11 @@ class CommitCoords(_RolloutIdAlias, _DigestWireModel):
                 )
             if self.delta_len == 0:
                 raise ValueError("held coordinates require a non-empty delta")
-        elif self.staging_key is not None or any(value is not None for value in digests):
+        elif (
+            self.staging_key is not None
+            or self.prompt_digest is not None
+            or any(value is not None for value in digests)
+        ):
             raise ValueError("capture_failed coordinates cannot carry staged payload metadata")
         elif self.delta_len != 0:
             raise ValueError("capture_failed coordinates cannot carry token deltas")
@@ -621,6 +630,9 @@ class CallRecord(_DigestWireModel, OmitsAbsentIdentity):
     # Whether the worker's receipt carried the four digests above (`staged`)
     # or vouched for the tokens with its own store (`held`). A held row has none of the four.
     custody: Custody = "staged"
+    # The receipt's ``prompt_digest``, which lets a framework tell a retried call from a second call with the same
+    # parent; ``None`` when the receipt carried none or the row predates the column. Gym never verifies it.
+    prompt_digest: PromptDigestHex | None = None
     # The response envelope ID observed before the model server returns the response.
     # Terminal attribution matches the scored ``response.id`` to this field.
     response_id: Identifier

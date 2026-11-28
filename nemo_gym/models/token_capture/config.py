@@ -187,8 +187,8 @@ class TokenCaptureSettings(BaseModel):
     external_staging_backend: ExternalStagingBackend = "vllm_worker"
     # Which receipt the worker may answer an admission with.
     # ``staged`` requires the digests a consumer verifies fetched tokens against.
-    # ``held`` accepts ids and lengths only, for a worker that keeps the tokens in its own store
-    # and joins them itself, so nothing on Gym's side ever fetches or verifies them.
+    # ``held`` accepts ids and lengths (and an unverified prompt digest), for a worker that keeps the tokens
+    # in its own store and joins them itself, so nothing on Gym's side ever fetches or verifies them.
     external_staging_custody: Custody = "staged"
     # Name of the environment variable containing the manifest-route bearer token.
     # The serving process reads the token without adding it to serialized configuration.

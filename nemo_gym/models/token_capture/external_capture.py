@@ -32,6 +32,7 @@ from nemo_gym.models.token_capture.sink import (
     NG_CAPTURE_FIELD,
     NG_COMMIT_COORDS_FIELD,
     NG_MESSAGE_ROLES_FIELD,
+    NG_TRAILING_NOTE_MESSAGES_FIELD,
     CaptureContext,
     current_capture_context,
     mark_external_staging_committed,
@@ -408,6 +409,7 @@ class _BaseExternalCaptureHandler(ABC):
             chain_hash=coords.chain_hash,
             cumulative_hash=coords.cumulative_hash,
             custody="held" if coords.disposition == "held" else "staged",
+            prompt_digest=coords.prompt_digest,
             response_id=response_id,
             output_items=(
                 [
@@ -539,6 +541,8 @@ class MegatronWorkerCaptureHandler(_BaseExternalCaptureHandler):
             if not all(isinstance(role, str) for role in roles):
                 raise ValueError("Megatron candidate admission requires a string role on every message")
             offload_params[NG_MESSAGE_ROLES_FIELD] = roles
+            # The trailing harness notes have no source item, so the proof leaves them out.
+            offload_params[NG_TRAILING_NOTE_MESSAGES_FIELD] = current_capture_context().trailing_note_messages
         offload_params[NG_CAPTURE_FIELD] = admission.model_dump(mode="json")
         # The worker stages the token delta itself, so Gym requests no token
         # echo (``return_tokenized_data``) on the HTTP path.

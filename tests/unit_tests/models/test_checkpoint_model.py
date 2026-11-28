@@ -448,16 +448,21 @@ async def test_restored_ledger_lets_the_next_attempt_resolve_its_parent(tmp_path
         await ledger.begin_call("r", "still-closed")
 
 
-async def test_restore_reopens_closed_admissions_from_older_checkpoint_rows(tmp_path: Path) -> None:
+@pytest.mark.parametrize("prompt_digest", [None, "5a" * 16], ids=["no-prompt-digest", "prompt-digest"])
+async def test_restore_reopens_closed_admissions_from_older_checkpoint_rows(
+    tmp_path: Path, prompt_digest: Optional[str]
+) -> None:
     ledger = FileLineageStore(tmp_path / "live")
-    await ledger.record(_commit(_call_record("c1"), [USER_1], [ASSISTANT_1], rollout_id="r"))
+    call = _call_record("c1", custody="held", prompt_digest=prompt_digest)
+    await ledger.record(_commit(call, [USER_1], [ASSISTANT_1], rollout_id="r"))
     await ledger.close_admissions("r")
     record = ModelRecord(episode_id=EpisodeId(rollout_id="r"), rows=ledger.export_rows("r"))
     restored = FileLineageStore(tmp_path / "restored")
     import_model_records(restored, [record])
     await restored.begin_call("r-a1", "next")
     manifest = RolloutManifest.model_validate(await restored.manifest("r-a1"))
-    assert [row.model_call_id for row in manifest.records] == ["c1"]
+    # The restored record is the exported one, prompt digest included, stamped with the attempt that made it.
+    assert manifest.records == [call.model_copy(update={"source_capture_key": "r"})]
     assert manifest.pending_call_ids == ["next"] and not manifest.failures
     with pytest.raises(CaptureAdmissionError, match="closed"):
         await ledger.begin_call("r", "still-closed")

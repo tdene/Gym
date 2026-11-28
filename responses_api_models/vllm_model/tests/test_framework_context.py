@@ -32,6 +32,7 @@ from nemo_gym.models.token_capture import (
     NG_CAPTURE_FIELD,
     NG_COMMIT_COORDS_FIELD,
     NG_MESSAGE_ROLES_FIELD,
+    NG_TRAILING_NOTE_MESSAGES_FIELD,
 )
 from nemo_gym.models.token_capture.harness_notes.opencode import OPENCODE_MAX_STEPS_PROMPT
 from nemo_gym.models.token_capture.staging import (
@@ -111,8 +112,8 @@ def make_capture_harness(
     ``dynamo`` serves the policy through the Dynamo dialect: the worker reads NeMo RL's fields from the
     ``nemo_rl:gym:`` annotation and answers in ``nvext.nemo_rl``, as NeMo RL's engine behind Dynamo does.
     ``megatron`` serves it through a Megatron worker: the worker reads Gym's fields from ``offload_params``, keeps
-    the tokens it generates, answers with held receipts, and continues a candidate only where the message roles
-    prove the cut (``_roles_prove_cut``).
+    the tokens it generates, answers with held receipts that carry a prompt digest, and continues a candidate only
+    where the message roles and the trailing note count prove the cut (``_roles_prove_cut``).
     """
     sink = sink if sink is not None else MemoryStagingSink()
     fetch_prefix = fetch_prefix if fetch_prefix is not None else sink.prefix
@@ -186,7 +187,10 @@ def make_capture_harness(
             payload["choices"][0]["message"]["reasoning"] = f"reasoning {index}"
         if admission is not None and megatron:
             continued = admission.mode == "token_in" or (
-                admission.mode == "candidate" and _roles_prove_cut(admission, fields[NG_MESSAGE_ROLES_FIELD])
+                admission.mode == "candidate"
+                and _roles_prove_cut(
+                    admission, fields[NG_MESSAGE_ROLES_FIELD], fields[NG_TRAILING_NOTE_MESSAGES_FIELD]
+                )
             )
             prev_len = admission.prev_len if continued else 0
             coords = CommitCoords(
@@ -199,6 +203,8 @@ def make_capture_harness(
                 weight_version=7,
                 disposition="held",
                 staging_key=f"engine-{index}",
+                # Every stub call has a distinct prompt, so each receipt carries its own digest.
+                prompt_digest=f"{index:032x}",
             )
             if not harness.omit_coords:
                 payload[NG_COMMIT_COORDS_FIELD] = coords.model_dump(mode="json")
@@ -266,14 +272,17 @@ def make_capture_harness(
     return harness
 
 
-def _roles_prove_cut(admission, roles):
-    """Whether the engine-bound roles end with the candidate's new source items, right after an assistant message.
+def _roles_prove_cut(admission, roles, notes):
+    """Whether the engine-bound roles prove the candidate's cut, as a Megatron worker checks them.
 
-    That message ends the candidate's own turn, where a Megatron worker cuts the prompt to splice its held tokens.
+    The last ``notes`` roles are harness notes forwarded as ``user`` messages. The roles before them end with the
+    candidate's new source items right after an assistant message, which ends the candidate's own turn: there the
+    worker cuts the prompt to splice its held tokens.
     """
     suffix = [item.role for item in admission.request_replay.items[admission.candidate_replay.item_count :]]
-    cut = len(roles) - len(suffix)
-    return cut > 0 and roles[cut - 1] == "assistant" and roles[cut:] == suffix
+    source, appended = roles[: len(roles) - notes], roles[len(roles) - notes :]
+    cut = len(source) - len(suffix)
+    return appended == ["user"] * notes and cut > 0 and source[cut - 1] == "assistant" and source[cut:] == suffix
 
 
 def _dynamo_gym_extras(body):
@@ -1829,7 +1838,8 @@ def test_system_suffix_requires_worker_opt_in(monkeypatch, tmp_path, allow_syste
     [
         (
             # At its step limit the harness ends one request with a note in the model's name, which Gym forwards as a
-            # user message and leaves out of the source history, so the roles cannot prove that candidate's cut.
+            # user message, leaves out of the source history and counts as a trailing note, so the worker still
+            # proves that candidate's cut.
             "chat/completions",
             [False, False, True, False],
             [
@@ -1846,17 +1856,18 @@ def test_system_suffix_requires_worker_opt_in(monkeypatch, tmp_path, allow_syste
             [None, ["user", "assistant", "tool"], ["user", "assistant", "tool", "assistant", "tool"]],
         ),
     ],
-    ids=["chat", "responses-tool-calls"],
+    ids=["chat-step-limit-note", "responses-tool-calls"],
 )
-def test_megatron_worker_continues_a_candidate_only_where_the_message_roles_prove_the_cut(
+def test_megatron_worker_continues_candidates_whose_roles_and_note_count_prove_the_cut(
     monkeypatch, tmp_path, dialect, notes, roles
 ):
     harness = make_capture_harness(monkeypatch, tmp_path, megatron=True)
     worker = NeMoGymAsyncOpenAI.create_chat_completion
-    sent_roles = []
+    sent_roles, sent_notes = [], []
 
     async def recording_worker(client, **body):
         sent_roles.append(body["offload_params"].get(NG_MESSAGE_ROLES_FIELD))
+        sent_notes.append(body["offload_params"].get(NG_TRAILING_NOTE_MESSAGES_FIELD))
         payload = await worker(client, **body)
         if dialect == "responses":
             payload["choices"][0]["finish_reason"] = "tool_calls"
@@ -1891,15 +1902,20 @@ def test_megatron_worker_continues_a_candidate_only_where_the_message_roles_prov
     assert not manifest.failures and not manifest.pending_call_ids
     assert [admission.mode for admission, _ in harness.worker_calls] == ["text"] + ["candidate"] * (len(notes) - 1)
     assert sent_roles == roles
+    # Only a candidate carries the count: 1 for the request that ends with the note, 0 for the others.
+    assert sent_notes == [None] + [int(note) for note in notes[1:]]
     assert all(record.custody == "held" and record.chain_hash is None for record in manifest.records)
+    # Every record returns the prompt digest its receipt carried.
+    assert [record.prompt_digest for record in manifest.records] == [
+        f"{index:032x}" for index in range(1, len(notes) + 1)
+    ]
     parent, chain = None, []
-    for (admission, _), record, note in zip(harness.worker_calls, manifest.records, notes, strict=True):
-        # Gym proposes each later call as its predecessor's continuation; the worker roots one the roles do not prove.
+    for (admission, _), record in zip(harness.worker_calls, manifest.records, strict=True):
+        # Gym proposes each later call as its predecessor's continuation, and the worker continues every one.
         parent_call_id = None if parent is None else parent.model_call_id
         assert (admission.parent_call_id, admission.staging_chain) == (parent_call_id, chain)
-        if parent is None or note:
-            assert (record.parent_call_id, record.root_reason) == (None, "worker_rooted" if note else "first_call")
-            chain = []
+        if parent is None:
+            assert (record.parent_call_id, record.root_reason) == (None, "first_call")
         else:
             assert (record.parent_call_id, record.prev_len) == (parent.model_call_id, parent.cum_len)
         parent, chain = record, chain + [record.staging_key]

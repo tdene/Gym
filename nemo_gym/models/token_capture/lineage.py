@@ -127,6 +127,7 @@ def _custody_columns(record: CallRecord, staging_chain: tuple[str, ...] | list[s
         "chain_hash": record.chain_hash,
         "cumulative_hash": record.cumulative_hash,
         "custody": record.custody,
+        "prompt_digest": record.prompt_digest,
         "response_id": record.response_id,
         "output_fingerprint": record.output_fingerprint or None,
         "continuation_fingerprint": record.continuation_fingerprint or None,
@@ -230,6 +231,8 @@ def _manifest_from_rows(capture_key: str, rows: list[dict]) -> dict:
                     chain_hash=_digest_column(row, "chain_hash"),
                     cumulative_hash=_digest_column(row, "cumulative_hash"),
                     custody=custody,
+                    # A row written before the column existed reads as a receipt without one.
+                    prompt_digest=row.get("prompt_digest"),
                     response_id=str(row["response_id"]),
                     admitted_at=row.get("admitted_at"),
                     output_fingerprint=row.get("output_fingerprint") or None,

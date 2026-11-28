@@ -91,7 +91,8 @@ LEDGER_ROW_MISSING_CHAIN_HASH_REASON = "ledger_row_missing_chain_hash"
 # A `staged` row carries the worker's digest, chain hash and cumulative hash,
 # so a consumer that fetches the staged delta can verify it.
 # A `held` row carries none: the worker keeps the tokens in its own store and joins them itself,
-# nothing on Gym's side ever fetches or verifies them, and its receipt is ids and lengths only.
+# nothing on Gym's side ever fetches or verifies them, and its receipt is ids and lengths
+# plus, optionally, the worker's prompt digest, which Gym stores without verifying.
 Custody = Literal["staged", "held"]
 
 # The error code the client receives, and a ``EngineRefusalRecord`` carries, when the engine refused a

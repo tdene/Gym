@@ -893,7 +893,8 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
         # all of them.
         # Resolve the parent from the received request before dispatch.
         # Exact prefix supply and capture share this decision.
-        if current_capture_context() is not None:
+        context = current_capture_context()
+        if context is not None:
             self._validate_capture_request(params)
             note = trailing_harness_note(list(params.messages))
             if note is not None:
@@ -903,6 +904,7 @@ class SimpleResponsesAPIModel(BaseResponsesAPIModel, SimpleServer):
                     update={"messages": [*params.messages[:-1], {"role": "user", "content": note}]}
                 )
                 request_messages = _request_messages(params)[:-1]
+                context.trailing_note_messages = 1
             else:
                 request_messages = _request_messages(params)
             try:

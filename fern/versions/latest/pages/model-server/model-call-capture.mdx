@@ -81,8 +81,10 @@ the external staged tokens, not the SSE text.
 The staging ledger's wire models (`nemo_gym/models/token_capture/staging/records.py`) forbid unknown
 fields, so the model server that stages a call and the framework that rebuilds the rollout from
 the staged rows must run the same Gym version. A framework whose Gym predates a column the model
-server writes, such as `source_capture_key` or `finish_reason`, rejects every manifest row as
-`invalid_manifest_row` and masks the rollout.
+server writes, such as `source_capture_key`, `finish_reason` or `prompt_digest`, rejects every manifest row as
+`invalid_manifest_row` and masks the rollout. In the same way, a model server whose Gym predates a field the
+worker puts on its receipts, such as `prompt_digest`, refuses every such receipt and records the call as failed
+(`invalid_worker_commit_coordinates`).
 
 ### Source-history continuity and context compaction
 
@@ -152,13 +154,20 @@ This requires a framework worker implementing Gym's capture protocol; stock vLLM
 For NeMo RL's engines behind a Dynamo frontend, set `external_staging_backend: dynamo_worker` instead; see
 [Token capture through Dynamo](/main/model-server/vllm#token-capture-through-dynamo).
 For Megatron Inference, set `external_staging_backend: megatron_worker`. Megatron RL's worker keeps the
-tokens it generates and answers held receipts (ids and lengths only), so with that worker also set
-`external_staging_custody: held`. Under the default `staged` custody Gym refuses those receipts and every
-captured call fails. Its prompt preparer receives `offload_params` but not the messages, so a candidate
-admission also carries the roles of the converted messages, in order, as `offload_params.ng_message_roles`.
-A candidate whose message boundary the worker cannot prove from those roles becomes a new root, recorded as
-`worker_rooted`. Megatron's inference server cannot measure context, so `/context/measure` (below) is not
-available with `megatron_worker`.
+tokens it generates and answers held receipts (ids and lengths, without the digests a staged receipt carries),
+so with that worker also set `external_staging_custody: held`. Under the default `staged` custody Gym refuses
+those receipts and every captured call fails. Every held receipt of that worker also carries `prompt_digest`, the
+worker's lowercase hexadecimal digest of the call's whole prompt token sequence (Gym accepts it on a staged
+receipt too); Gym stores it on the call's ledger row and returns it on the manifest's call record without
+verifying it, so a framework can tell a retried call (same parent, same prompt) from a second call. A model server
+whose Gym predates `prompt_digest` therefore refuses every receipt of that worker and every captured call fails,
+so deploy a Gym with this field no later than the worker. Megatron's prompt preparer receives `offload_params` but
+not the messages, so a candidate admission also carries the roles of the converted messages, in order, as
+`offload_params.ng_message_roles`, and as `offload_params.ng_trailing_note_messages` the number of messages at
+their end that are harness notes (such as OpenCode's step-limit note, which Gym forwards as a `user` message and
+leaves out of the source history), 0 when there is none. A candidate whose message boundary the worker cannot
+prove from those roles and that count becomes a new root, recorded as `worker_rooted`. Megatron's inference
+server cannot measure context, so `/context/measure` (below) is not available with `megatron_worker`.
 Keep the usual per-agent capture opt-in or `all_agents: true`. `rebuild_response: false` preserves
 ordinary rollout output for framework reconstruction instead of Gym's single-chain rebuilding.
 

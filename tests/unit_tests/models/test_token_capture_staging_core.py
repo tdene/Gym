@@ -302,6 +302,9 @@ def test_coords_enforce_staged_and_failed_shapes() -> None:
         failed.model_copy(update={"digest": "1" * 64}).__class__.model_validate(
             {**failed.model_dump(), "digest": "1" * 64}
         )
+    # A failed capture leaves no ledger row to store a prompt digest on.
+    with pytest.raises(ValidationError, match="cannot carry staged payload"):
+        CommitCoords.model_validate({**failed.model_dump(), "prompt_digest": "1" * 32})
 
 
 def test_held_coords_rows_and_admissions_carry_ids_and_lengths_only() -> None:
@@ -375,6 +378,49 @@ def _manifest_row() -> CallRecord:
         cumulative_hash=payload["cumulative_hash"],
         response_id="chatcmpl-call-1",
     )
+
+
+@pytest.mark.parametrize(
+    ("prompt_digest", "error"),
+    [
+        (None, None),
+        # The length of Megatron's token digests (128-bit BLAKE2b); 16 to 128 hex characters are accepted.
+        ("0f" * 16, None),
+        ("0123456789abcdef", None),
+        ("f" * 128, None),
+        ("0F" * 16, "prompt_digest\n.*should match pattern"),
+        ("f" * 15, "prompt_digest\n.*should match pattern"),
+        ("f" * 129, "prompt_digest\n.*should match pattern"),
+        ("g" * 32, "prompt_digest\n.*should match pattern"),
+        (2**64, "prompt_digest\n.*should be a valid string"),
+    ],
+    ids=["absent", "megatron", "shortest", "longest", "uppercase", "too-short", "too-long", "not-hex", "not-a-string"],
+)
+def test_staged_and_held_receipts_and_rows_carry_an_unverified_prompt_digest(prompt_digest, error) -> None:
+    digests = ("digest", "extras_digest", "chain_hash", "cumulative_hash")
+    staged_row = _manifest_row().model_dump()
+    held_row = {**staged_row, "custody": "held", **dict.fromkeys(digests)}
+    coords_fields = ("model_call_id", "parent_call_id", "prev_len", "delta_len", "cum_len", "weight_version")
+    staged_coords = {
+        "capture_key": "rollout-1",
+        "staging_key": "backend/key",
+        **{name: staged_row[name] for name in coords_fields + digests},
+    }
+    held_coords = {**staged_coords, **dict.fromkeys(digests), "disposition": "held"}
+    carriers = (
+        (CommitCoords, staged_coords),
+        (CommitCoords, held_coords),
+        (CallRecord, staged_row),
+        (CallRecord, held_row),
+    )
+    for model, fields in carriers:
+        if error is not None:
+            with pytest.raises(ValidationError, match=error):
+                model.model_validate({**fields, "prompt_digest": prompt_digest})
+            continue
+        carrier = model.model_validate({**fields, "prompt_digest": prompt_digest})
+        assert carrier.prompt_digest == prompt_digest
+        assert model.model_validate_json(carrier.model_dump_json()) == carrier
 
 
 def test_a_receipt_names_its_agent_instance_only_when_it_covers_one() -> None:

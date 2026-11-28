@@ -21,6 +21,7 @@ from nemo_gym.models.token_capture.records import IDENTITY_FIELDS, ModelRef
 from nemo_gym.models.token_capture.replay import render_options_digest, replay_context, summarize_replay
 from nemo_gym.models.token_capture.sink import (
     NG_MESSAGE_ROLES_FIELD,
+    NG_TRAILING_NOTE_MESSAGES_FIELD,
     CaptureContext,
     reset_token_sink,
     set_token_sink,
@@ -218,7 +219,8 @@ def test_megatron_handler_rejects_invalid_request_contract(
 
 
 @pytest.mark.parametrize("mode", ["text", "token_in", "candidate"])
-def test_megatron_handler_sends_message_roles_only_with_a_candidate(mode: str) -> None:
+@pytest.mark.parametrize("notes", [0, 1])
+def test_megatron_handler_sends_message_roles_and_note_count_only_with_a_candidate(mode: str, notes: int) -> None:
     context = _candidate_context(InMemoryLineageStore())
     if mode != "candidate":
         # Fingerprint resolution admits the same request as a root or as a token_in continuation of c0.
@@ -227,18 +229,25 @@ def test_megatron_handler_sends_message_roles_only_with_a_candidate(mode: str) -
         context.capture_admission = CaptureAdmission(
             capture_key="rollout-1", model_call_id="c1", mode=mode, **(parent if mode == "token_in" else {})
         )
+    # The model server forwards a trailing harness note as a user message that has no source item.
+    context.trailing_note_messages = notes
+    note_messages = [{"role": "user", "content": "maximum steps reached"}] * notes
     token = set_token_sink(context)
     try:
-        payload = MegatronWorkerCaptureHandler().prepare_request({"messages": copy.deepcopy(_CONTINUATION)})
+        payload = MegatronWorkerCaptureHandler().prepare_request(
+            {"messages": copy.deepcopy(_CONTINUATION) + note_messages}
+        )
     finally:
         reset_token_sink(token)
 
     offload_params = payload["offload_params"]
     assert offload_params["ng_capture"]["mode"] == mode
     if mode == "candidate":
-        assert offload_params[NG_MESSAGE_ROLES_FIELD] == ["system", "user", "assistant", "user"]
+        assert offload_params[NG_MESSAGE_ROLES_FIELD] == ["system", "user", "assistant", "user"] + ["user"] * notes
+        assert offload_params[NG_TRAILING_NOTE_MESSAGES_FIELD] == notes
     else:
         assert NG_MESSAGE_ROLES_FIELD not in offload_params
+        assert NG_TRAILING_NOTE_MESSAGES_FIELD not in offload_params
 
 
 @pytest.mark.parametrize(
@@ -375,6 +384,19 @@ class _FinalizeCase:
 _FINALIZE_CASES = {
     "staged": _FinalizeCase(coords_payload=_staged_coords(), expected_failure=None),
     "held": _FinalizeCase(coords_payload=_held_coords(), expected_failure=None, custody="held"),
+    # The worker's prompt digest rides the receipt onto the row, whatever the custody.
+    "held-prompt-digest": _FinalizeCase(
+        coords_payload={**_held_coords(), "prompt_digest": "5a" * 16}, expected_failure=None, custody="held"
+    ),
+    "staged-prompt-digest": _FinalizeCase(
+        coords_payload={**_staged_coords(), "prompt_digest": "5a" * 16}, expected_failure=None
+    ),
+    # A malformed prompt digest poisons the call like any other malformed receipt field.
+    "held-malformed-prompt-digest": _FinalizeCase(
+        coords_payload={**_held_coords(), "prompt_digest": "5A" * 16},
+        expected_failure=INVALID_COMMIT_COORDS_REASON,
+        custody="held",
+    ),
     # A held receipt is unverifiable, so a server configured for staged custody refuses it.
     "held-not-configured": _FinalizeCase(coords_payload=_held_coords(), expected_failure=INVALID_COMMIT_COORDS_REASON),
     "held-candidate-accepted": _FinalizeCase(
@@ -506,6 +528,7 @@ async def test_handler_finalization_updates_lineage_and_cleans_transport(handler
             assert record["cumulative_hash"] == "3" * 64
         assert record["response_id"] == "request-1"
         assert record["parent_call_id"] == case.coords_payload["parent_call_id"]
+        assert record["prompt_digest"] == case.coords_payload["prompt_digest"]
         assert record["root_reason"] == case.root_reason
         _assert_transport_fields_stripped(payload)
     else:

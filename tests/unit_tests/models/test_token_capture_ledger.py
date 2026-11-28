@@ -122,6 +122,7 @@ def _call_record(
     admitted_at: float | None = 1_755_600_000.25,
     finish_reason: str | None = None,
     custody: str = "staged",
+    prompt_digest: str | None = None,
 ) -> CallRecord:
     if delta_len is None:
         delta_len = len(TOKENS_1) - prev_len
@@ -140,6 +141,7 @@ def _call_record(
             fingerprint_version=FINGERPRINT_VERSION,
             finish_reason=finish_reason,
             custody="held",
+            prompt_digest=prompt_digest,
         )
     return CallRecord(
         model_call_id=model_call_id,
@@ -158,6 +160,7 @@ def _call_record(
         cumulative_hash=cumulative_hash,
         fingerprint_version=FINGERPRINT_VERSION,
         finish_reason=finish_reason,
+        prompt_digest=prompt_digest,
     )
 
 
@@ -294,22 +297,30 @@ async def test_row_without_admitted_at_still_validates(store):
 
 
 @pytest.mark.asyncio
-async def test_ledger_row_round_trips_the_finish_reason(store):
-    await store.record(_commit(_call_record("c1", finish_reason="length"), [USER_1], [ASSISTANT_1]))
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [("finish_reason", "length"), ("prompt_digest", "5a" * 16)],
+    ids=["finish_reason", "prompt_digest"],
+)
+async def test_ledger_row_round_trips_an_optional_column(store, column, value):
+    await store.record(_commit(_call_record("c1", **{column: value}), [USER_1], [ASSISTANT_1]))
     manifest = RolloutManifest.model_validate(await store.manifest("r1"))
     (record,) = manifest.records
-    assert record.finish_reason == "length"
+    assert getattr(record, column) == value
 
 
-def test_a_custody_row_without_the_finish_reason_column_reads_an_unstated_reason():
+@pytest.mark.parametrize("column", ["finish_reason", "prompt_digest"])
+@pytest.mark.parametrize("custody", ["staged", "held"])
+def test_a_custody_row_without_a_later_column_reads_it_as_unstated(column, custody):
     """A row written before the column existed is still a valid manifest row."""
     from nemo_gym.models.token_capture.lineage import _manifest_from_rows
 
-    row = {"model_call_id": "c1", **_custody_columns(_call_record("c1"), ("r1/c1",))}
-    del row["finish_reason"]
+    record = _call_record("c1", custody=custody, finish_reason="length", prompt_digest="5a" * 16)
+    row = {"model_call_id": "c1", **_custody_columns(record, ("r1/c1",))}
+    del row[column]
     manifest = RolloutManifest.model_validate(_manifest_from_rows("r1", [row]))
-    (record,) = manifest.records
-    assert record.finish_reason is None
+    (read,) = manifest.records
+    assert read == record.model_copy(update={column: None})
 
 
 @pytest.mark.asyncio
@@ -336,6 +347,7 @@ async def test_same_call_commit_is_idempotent_and_conflicts_raise(store):
         {"response_id": "chatcmpl-other"},
         {"admitted_at": 1.0},
         {"finish_reason": "length"},
+        {"prompt_digest": "5a" * 16},
     ],
 )
 async def test_recommit_with_changed_metadata_conflicts_even_when_index_agrees(store, changed):
@@ -391,12 +403,15 @@ async def _admit(store, request_items, rollout_id="r1", model_call_id="c2", iden
 
 
 @pytest.mark.asyncio
-async def test_held_rows_round_trip_and_admit_children_without_a_chain_hash(store):
-    await store.record(_commit(_call_record("c1", custody="held"), [USER_1], [ASSISTANT_1]))
+@pytest.mark.parametrize("prompt_digest", [None, "5a" * 16], ids=["no-prompt-digest", "prompt-digest"])
+async def test_held_rows_round_trip_and_admit_children_without_a_chain_hash(store, prompt_digest):
+    held = _call_record("c1", custody="held", prompt_digest=prompt_digest)
+    await store.record(_commit(held, [USER_1], [ASSISTANT_1]))
     manifest = RolloutManifest.model_validate(await store.manifest("r1"))
     (record,) = manifest.records
-    assert manifest.failures == [] and record == _call_record("c1", custody="held")
+    assert manifest.failures == [] and record == held
     assert (record.custody, record.digest, record.chain_hash, record.cumulative_hash) == ("held", None, None, None)
+    assert record.prompt_digest == prompt_digest
     context = await _admit(store, [USER_1, ASSISTANT_1, USER_2])
     admission = context.capture_admission
     assert admission is not None and admission.mode == "token_in"

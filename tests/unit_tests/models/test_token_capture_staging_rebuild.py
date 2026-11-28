@@ -178,9 +178,14 @@ def test_held_rows_cannot_be_rebuilt() -> None:
     assert error.value.code == "held_custody_row"
 
 
-def test_verify_and_linearize_selects_only_terminal_ancestry() -> None:
+@pytest.mark.parametrize("prompt_digest", [None, "5a" * 16], ids=["no-prompt-digest", "prompt-digest"])
+def test_verify_and_linearize_selects_only_terminal_ancestry(prompt_digest: str | None) -> None:
     receipt, snapshots = _branched()
-    row = verify_and_linearize(receipt, snapshots)
+    # The worker's prompt digest is opaque: it enters no digest, chain hash or comparison.
+    manifest = [
+        CallRecord.model_validate({**row.model_dump(), "prompt_digest": prompt_digest}) for row in receipt.manifest
+    ]
+    row = verify_and_linearize(receipt.model_copy(update={"manifest": manifest}), snapshots)
     assert row.model_call_ids == ["root", "main"]
     assert row.token_ids == [10, 11, 12, 20, 21]
     assert row.token_mask == [0.0, 0.0, 1.0, 0.0, 1.0]

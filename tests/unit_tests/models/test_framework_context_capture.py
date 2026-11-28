@@ -13,6 +13,7 @@ from nemo_gym.models.token_capture.lineage import FileLineageStore, InMemoryLine
 from nemo_gym.models.token_capture.replay import replay_context, summarize_replay
 from nemo_gym.models.token_capture.sink import (
     NG_MESSAGE_ROLES_FIELD,
+    NG_TRAILING_NOTE_MESSAGES_FIELD,
     CaptureContext,
     register_call_intent,
     reset_token_sink,
@@ -601,10 +602,12 @@ async def test_source_and_effective_options_choose_root_or_proven_candidate(ledg
         assert admission.request_replay.render_digest is not None
         assert "required_prefix_token_ids" not in payload
         if worker.handler is MegatronWorkerCaptureHandler:
-            # Only a candidate that survives the render check carries the roles the worker proves its cut with.
+            # Only a candidate that survives the render check carries the roles and the note count the worker proves
+            # its cut with.
             assert payload["offload_params"].get(NG_MESSAGE_ROLES_FIELD) == (
                 [message["role"] for message in current] if matched else None
             )
+            assert payload["offload_params"].get(NG_TRAILING_NOTE_MESSAGES_FIELD) == (0 if matched else None)
     finally:
         reset_token_sink(token)
 

@@ -13,7 +13,8 @@ still extends those tokens, because the worker keeps them from the parent.
 
 This keeps calls chained where the parent's exact tokens carry over: external staging, or prefix supply on the model
 server. With ``parent_resolution: source_history``, the replayed history leaves the note out while the forwarded
-messages end with it, so each call past the step limit starts a new chain, as it did before. In-process capture
+messages end with it. A Megatron worker, told how many messages are such notes (``ng_trailing_note_messages``),
+still continues the call; with other workers each call past the step limit starts a new chain. In-process capture
 without prefix supply still fails closed: the trajectory build finds ``parent_digest_mismatch`` and does not link
 the call to its parent.
 
