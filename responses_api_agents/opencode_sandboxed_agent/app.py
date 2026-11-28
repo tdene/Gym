@@ -34,11 +34,12 @@ from tempfile import TemporaryDirectory
 from time import monotonic, time
 from traceback import format_exc
 from typing import Any, ClassVar, Dict, List, Literal, NamedTuple, Optional
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 from fastapi import Request
 from openai.types.responses import ResponseInputTextParam
-from pydantic import ConfigDict, Field, FilePath
+from pydantic import ConfigDict, Field, FilePath, field_validator
 
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
@@ -105,7 +106,7 @@ from nemo_gym.trajectory import (
     ToolCallObservation,
     TrajectoryRecord,
 )
-from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint, is_nemo_gym_fastapi_worker
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint, is_nemo_gym_fastapi_worker, reachable_host
 from nemo_gym.utils.exception_inspection import error_to_http_status, provider_error_reason, sandbox_failure_prefix
 from responses_api_agents.opencode_agent.observability import (
     append_opencode_turns,
@@ -559,6 +560,36 @@ OPENCODE_IMAGE_LIMITS_UNRESTRICTED = {
 class OpenCodeSandboxedAgentConfig(BaseResponsesAPIAgentConfig):
     resources_server: ResourcesServerRef
     model_server: ModelServerRef
+    # The model server's address as the sandbox sees it, for a sandbox that cannot reach the address the model
+    # server is registered under: a relay, tunnel or gateway that forwards to that same model server. The
+    # run's rollout prefix and ``/v1`` are appended to it as they are to the registered address.
+    sandbox_model_base_url: str | None = None
+
+    @field_validator("sandbox_model_base_url")
+    @classmethod
+    def normalize_sandbox_model_base_url(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        parsed = urlsplit(value.strip())
+        try:
+            parsed.port  # urlsplit checks the port only when it is read
+            port_is_valid = True
+        except ValueError:
+            port_is_valid = False
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or not port_is_valid
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("sandbox_model_base_url must be an HTTP(S) URL without a query or fragment")
+        # This is the model server's address as seen by the sandbox, not the
+        # /v1 endpoint. Accept either form to match other sandboxed agents.
+        path = parsed.path.rstrip("/")
+        if path.endswith("/v1"):
+            path = path[:-3]
+        return urlunsplit((parsed.scheme, parsed.netloc, path, "", "")).rstrip("/")
 
     opencode_version: str = OPENCODE_VERSION
     remote_opencode_install_script_path: Optional[str] = None
@@ -805,6 +836,22 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         self._sandbox_id_to_sandbox: Dict[str, AsyncSandbox] = dict()
         self._sandbox_id_to_run_result: Dict[str, Dict[str, Any]] = dict()
 
+    def _sandbox_model_url(self, *, require_reachable: bool) -> str:
+        """The Model Server address as the sandbox sees it, before the per-rollout prefix."""
+        override = self.config.sandbox_model_base_url
+        if override is None:
+            return sandbox_server_url(self.config.model_server.name, require_reachable=require_reachable)
+        if require_reachable:
+            try:
+                reachable_host(override)
+            except ValueError as error:
+                # The shared message advises moving the model server's bind address, which cannot help here.
+                raise ValueError(
+                    f"sandbox_model_base_url {override!r} is not an address a sandbox with restricted network "
+                    "access can reach; set it to the relay's sandbox-reachable address"
+                ) from error
+        return override
+
     async def _start_sandbox(
         self,
         sandbox_id: Optional[str] = None,
@@ -858,7 +905,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
         )
 
         if self.config.network_access != "inherit":
-            urls = [sandbox_server_url(self.config.model_server.name, require_reachable=True)]
+            urls = [self._sandbox_model_url(require_reachable=True)]
             if self.config.network_access == "model_and_tools":
                 if not self.config.tool_servers:
                     raise ValueError("model_and_tools requires tool_servers")
@@ -1062,9 +1109,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                     raise ValueError(f"opencode_config model {model_id} is not opencode_model_id")
         base_url = (
             self.base_url_for_run(
-                base_url=sandbox_server_url(
-                    self.config.model_server.name, require_reachable=self.config.network_access != "inherit"
-                ),
+                base_url=self._sandbox_model_url(require_reachable=self.config.network_access != "inherit"),
                 body=await request.json(),
             )
             + "/v1"

@@ -354,6 +354,25 @@ class TestSandboxModelUrl:
         assert config["provider"]["nemo_gym"]["options"]["baseURL"] == "http://sandbox-gw:7000/ng-rollout/xyz/v1"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "override",
+        ["https://gateway.example.com/gym/model", "http://127.0.0.1:7000/gym/model"],
+        ids=("gateway", "loopback-relay"),
+    )
+    async def test_explicit_override_keeps_its_own_path_and_wins_over_the_docker_rewrite(
+        self, tmp_path, monkeypatch, override
+    ):
+        """A gateway's route to the model server is part of the address: the run's path follows it, once.
+        The Docker rewrite is for the model server's own loopback address, not for an address that was given."""
+        agent = make_agent(tmp_path, sandbox_model_base_url=override)
+        monkeypatch.setattr(agent, "_uses_docker_provider", lambda: True)
+        monkeypatch.setattr(type(agent), "base_url_for_run", lambda self, base_url, body: f"{base_url}/ng-rollout/xyz")
+
+        config = await agent._create_opencode_config(_FakeRequest())
+
+        assert config["provider"]["nemo_gym"]["options"]["baseURL"] == f"{override}/ng-rollout/xyz/v1"
+
+    @pytest.mark.asyncio
     async def test_non_docker_provider_leaves_the_url_alone(self, tmp_path, monkeypatch):
         agent = make_agent(tmp_path)
         monkeypatch.setattr(agent, "_uses_docker_provider", lambda: False)

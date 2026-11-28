@@ -64,6 +64,43 @@ checksum before use. Gym uploads it through the sandbox file API and installs it
 alongside OpenCode before execution; no sandbox internet access or root package
 installation is needed. The default is `null`, preserving existing behavior.
 
+## Model endpoint
+
+OpenCode inside the sandbox calls the Gym model server named by `model_server` at the
+address that server is registered under, so the server's request handling, model-call
+capture and training token capture apply to every call.
+
+Set `sandbox_model_base_url` only when the sandbox cannot reach that address, for
+example sandboxes on a cluster without a route to the Gym host. Point it at a relay,
+tunnel or gateway that forwards to the same model server. An optional `/v1` suffix is
+accepted, any reverse-proxy path is preserved, and Gym appends the run's rollout prefix
+and `/v1` to it as it does to the model server's own address. A URL that bypasses the
+model server (such as a backend vLLM or API URL) skips its handling and capture.
+
+Configs that inherit `configs/opencode_sandboxed_agent.yaml` read the value from
+`NEMO_GYM_SANDBOX_MODEL_BASE_URL`, so it can be set at launch:
+
+```bash
+export NEMO_GYM_SANDBOX_MODEL_BASE_URL=https://gateway.example.com/gym/model
+```
+
+The presets built on `configs/benchmark.yaml` do not read that variable; set the key on
+their agent instead.
+
+The setting changes only what the sandbox is told. The model server's listening address
+and Gym's own calls to it stay as they are, and it does not apply to tool servers.
+What it does not cover:
+
+- **A sandbox lent by a resources server** keeps the egress rule that server gave it.
+  Where such a rule is in force (`enforce_agent_no_network`, `task_network_policy`), it is
+  built from the model server's own address and must also allow this URL's host.
+- **This agent's own restricted `network_access`** does follow the setting: the allowlist
+  names this URL's host instead of the model server's, and the model server's own address
+  no longer has to be sandbox-reachable.
+- **Other agents.** `vibench_agent`, which extends this agent, has the setting.
+  `pi_sandboxed_agent` and the session harness [`opencode_agent`](../opencode_agent/README.md)
+  do not read it.
+
 ## Per-row sandbox inputs
 
 ```yaml

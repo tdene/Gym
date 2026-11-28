@@ -9,6 +9,8 @@ opencode_sandboxed_agent:
       model_server:
         type: responses_api_models
         name: policy_model
+      # Set only when the sandbox cannot reach the model server's own address (see the README).
+      sandbox_model_base_url: ${oc.env:NEMO_GYM_SANDBOX_MODEL_BASE_URL,null}
       token_id_capture: true
       # The release this deprecated agent's plugins and capture were checked on; the code default follows
       # opencode_agent's (OPENCODE_VERSION in responses_api_agents/opencode_agent/runtime.py).

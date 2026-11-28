@@ -110,16 +110,6 @@ def _origin(url: str) -> str:
     return url[:-3].rstrip("/") if url.endswith("/v1") else url
 
 
-def _path_suffix(url: str) -> str:
-    """The path portion of a model URL, e.g. ``/ng-rollout/<id>/v1``.
-
-    Preserved verbatim so an explicit ``sandbox_model_base_url`` cannot drop the run's
-    token-capture path.
-    """
-    parsed = urlparse(url)
-    return parsed.path or "/v1"
-
-
 def rewrite_loopback_url_for_docker(url: str, gateway_host: str = DOCKER_HOST_GATEWAY) -> str:
     """Rewrite a host-loopback model URL so a bridged container can reach it.
 
@@ -148,10 +138,10 @@ class VibenchAgentConfig(OpenCodeSandboxedAgentConfig):
     # Ceiling on taring and downloading the finished app.
     harvest_timeout_s: int = 900
 
-    # Model URL as seen from inside the sandbox. When unset, a Docker sandbox rewrites
-    # loopback ``get_server_url`` hosts to ``host.docker.internal``. Set this for
-    # OpenSandbox (or any provider whose boxes have their own address).
-    sandbox_model_base_url: Optional[str] = None
+    # ``sandbox_model_base_url`` (the parent's field) is the model URL as seen from inside the
+    # sandbox. When it is unset, a Docker sandbox rewrites loopback ``get_server_url`` hosts to
+    # ``host.docker.internal``. Set it for OpenSandbox (or any provider whose boxes have their
+    # own address).
 
 
 class VibenchAgent(OpenCodeSandboxedAgent):
@@ -179,12 +169,9 @@ class VibenchAgent(OpenCodeSandboxedAgent):
         if not isinstance(options, dict) or not isinstance(options.get("baseURL"), str):
             return config
 
-        override = (self.config.sandbox_model_base_url or "").strip()
-        if override:
-            # An explicit address (OpenSandbox and friends) replaces the origin outright,
-            # but the run's path suffix still has to survive.
-            options["baseURL"] = _origin(override) + _path_suffix(options["baseURL"])
-        elif self._uses_docker_provider():
+        # An explicit ``sandbox_model_base_url`` (OpenSandbox and friends) is already the base of
+        # the parent's URL, with the run's path after it; only the unset case needs the rewrite.
+        if not self.config.sandbox_model_base_url and self._uses_docker_provider():
             options["baseURL"] = rewrite_loopback_url_for_docker(options["baseURL"]) + "/v1"
         return config
 

@@ -31,6 +31,7 @@ from unittest.mock import AsyncMock, MagicMock, call
 
 import anyio
 from fastapi import Request
+from omegaconf import OmegaConf
 from pydantic import ValidationError
 from pytest import LogCaptureFixture, MonkeyPatch, fixture, mark, raises
 
@@ -108,7 +109,7 @@ class TestOpenCodeSandboxedAgent:
         )
         subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
 
-    def _create_config(self) -> OpenCodeSandboxedAgentConfig:
+    def _create_config(self, **overrides: Any) -> OpenCodeSandboxedAgentConfig:
         return OpenCodeSandboxedAgentConfig(
             host="0.0.0.0",
             port=8080,
@@ -122,6 +123,7 @@ class TestOpenCodeSandboxedAgent:
             sandbox_timeout=60,
             opencode_max_context_window=0,
             token_id_capture=True,
+            **overrides,
         )
 
     @mark.parametrize("worker", [False, True])
@@ -1072,6 +1074,99 @@ class TestOpenCodeSandboxedAgent:
         stable_date = "file:///tmp/nemo-gym-stable-date.js"
         assert (stable_date in config.get("plugin", [])) == token_capture_enabled
 
+    @mark.parametrize(
+        ("token_capture_enabled", "expected_base_url"),
+        [
+            (False, "https://gateway.example.com/gym/model/v1"),
+            (True, "https://gateway.example.com/gym/model/ng-rollout/7-2/training-token-capture/v1"),
+        ],
+        ids=("no-capture", "token-capture"),
+    )
+    async def test_create_opencode_config_hands_the_sandbox_its_own_model_url(
+        self, monkeypatch: MonkeyPatch, token_capture_enabled: bool, expected_base_url: str
+    ) -> None:
+        """With sandbox_model_base_url the sandbox is told that address, its path kept, and the run's prefix
+        and /v1 come after it. The model server's registered address is not looked up at all."""
+        server_client = MagicMock(spec=ServerClient)
+        server_client.global_config_dict = {
+            "observability_enabled": False,
+            "token_id_capture": {"enabled": token_capture_enabled, "all_agents": False},
+        }
+        config = self._create_config(sandbox_model_base_url="https://gateway.example.com/gym/model/v1")
+        server = OpenCodeSandboxedAgent(config=config, server_client=server_client)
+        registered = MagicMock(side_effect=AssertionError("the registered address must not be looked up"))
+        monkeypatch.setattr("responses_api_agents.opencode_sandboxed_agent.app.sandbox_server_url", registered)
+        request = MagicMock()
+        request.json = AsyncMock(
+            return_value={
+                "responses_create_params": {"input": "solve"},
+                "_ng_task_index": 7,
+                "_ng_rollout_index": 2,
+            }
+        )
+
+        opencode_config = await server._create_opencode_config(request)
+
+        assert opencode_config["provider"]["nemo_gym"]["options"]["baseURL"] == expected_base_url
+        registered.assert_not_called()
+
+    @mark.parametrize(
+        ("value", "expected"),
+        [
+            (None, None),
+            ("", None),
+            ("   ", None),
+            ("http://10.0.0.5:8000", "http://10.0.0.5:8000"),
+            ("http://10.0.0.5:8000/v1", "http://10.0.0.5:8000"),
+            (" https://gateway.example.com/gym/model/ ", "https://gateway.example.com/gym/model"),
+            ("https://gateway.example.com/gym/model/v1/", "https://gateway.example.com/gym/model"),
+        ],
+    )
+    def test_sandbox_model_base_url_is_the_address_without_the_v1_suffix(
+        self, value: str | None, expected: str | None
+    ) -> None:
+        assert self._create_config(sandbox_model_base_url=value).sandbox_model_base_url == expected
+
+    @mark.parametrize(
+        "value",
+        [
+            "gateway.example.com:8000",
+            "ftp://gateway.example.com",
+            "https://",
+            "https://gateway.example.com/model?key=value",
+            "https://gateway.example.com/model#part",
+            "https://gateway.example.com:80a/model",
+            "https://gateway.example.com:99999/model",
+        ],
+    )
+    def test_sandbox_model_base_url_must_be_a_plain_http_url(self, value: str) -> None:
+        with raises(ValidationError, match="sandbox_model_base_url must be an HTTP"):
+            self._create_config(sandbox_model_base_url=value)
+
+    @mark.parametrize(
+        ("variable", "expected"),
+        [
+            (None, None),
+            ("", None),
+            ("https://gateway.example.com/gym/model/v1", "https://gateway.example.com/gym/model"),
+        ],
+        ids=("unset", "blank", "set"),
+    )
+    def test_base_config_reads_sandbox_model_base_url_from_the_environment(
+        self, monkeypatch: MonkeyPatch, variable: str | None, expected: str | None
+    ) -> None:
+        """Configs that inherit opencode_sandboxed_agent.yaml take the address from the launch environment."""
+        if variable is None:
+            monkeypatch.delenv("NEMO_GYM_SANDBOX_MODEL_BASE_URL", raising=False)
+        else:
+            monkeypatch.setenv("NEMO_GYM_SANDBOX_MODEL_BASE_URL", variable)
+        base_config = OmegaConf.load(Path(app_module.__file__).parent / "configs" / "opencode_sandboxed_agent.yaml")
+        agent_block = base_config.opencode_sandboxed_agent.responses_api_agents.opencode_sandboxed_agent
+
+        config = self._create_config(sandbox_model_base_url=agent_block.sandbox_model_base_url)
+
+        assert config.sandbox_model_base_url == expected
+
     async def test_create_opencode_config_merges_recursively(self, monkeypatch: MonkeyPatch) -> None:
         """A nested override must not blow away its siblings in the generated config.
 
@@ -1793,6 +1888,36 @@ class TestBenchmarkLifecycle:
         assert config.sandbox_config.get("provider_options") is None
         config.network_access = "model_and_tools"
         with raises(ValueError, match="tool_servers"):
+            await server._start_sandbox()
+
+    async def test_network_policy_allows_the_host_of_the_sandbox_model_url(self, monkeypatch):
+        """A restricted sandbox must reach the address it is told to call the model at. With
+        sandbox_model_base_url that is its host; the model server's own address need not be reachable."""
+        sandbox = MagicMock(start=AsyncMock())
+        monkeypatch.setattr(app_module, "get_global_config_dict", lambda: {})
+        monkeypatch.setattr(app_module, "create_provider", lambda *_: SimpleNamespace(name="opensandbox"))
+        monkeypatch.setattr(app_module, "resolve_provider_config", lambda *_: SimpleNamespace(name="opensandbox"))
+        monkeypatch.setattr(app_module, "resolve_provider_metadata", lambda *_: {})
+        monkeypatch.setattr(app_module, "AsyncSandbox", MagicMock(return_value=sandbox))
+        registered = MagicMock(side_effect=AssertionError("the registered address must not be looked up"))
+        monkeypatch.setattr(app_module, "sandbox_server_url", registered)
+        config = self._create_config(sandbox_model_base_url="https://gateway.example.com/gym/model")
+        config.network_access = "model_only"
+        config.sandbox_config = {"image": "registry/image@sha256:abc"}
+        server = OpenCodeSandboxedAgent(config=config, server_client=MagicMock(spec=ServerClient))
+
+        await server._start_sandbox()
+
+        spec = sandbox.start.await_args.args[0]
+        assert spec.provider_options["network_policy"] == {
+            "defaultAction": "deny",
+            "egress": [{"action": "allow", "target": "gateway.example.com"}],
+        }
+        registered.assert_not_called()
+
+        # An address only the Gym host can use is refused, and the error names the setting to change.
+        config.sandbox_model_base_url = "http://127.0.0.1:9000"
+        with raises(ValueError, match="sandbox_model_base_url 'http://127.0.0.1:9000' is not an address"):
             await server._start_sandbox()
 
     async def test_row_provider_options_are_allowlisted_and_cannot_set_a_restricted_network_policy(self, monkeypatch):
