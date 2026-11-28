@@ -303,9 +303,9 @@ def test_sequential_calls_share_attempt_and_store_independent_roots(monkeypatch,
     assert harness.worker_calls[1][0].parent_call_id == manifest.records[0].model_call_id
 
 
-@pytest.mark.parametrize("dynamo", [False, True], ids=["vllm", "dynamo"])
-def test_measurement_uses_same_candidate_without_ledger_writes(monkeypatch, tmp_path, dynamo):
-    harness = make_capture_harness(monkeypatch, tmp_path, dynamo=dynamo)
+@pytest.mark.parametrize("backend", ["vllm", "dynamo", "megatron"])
+def test_measurement_uses_same_candidate_without_ledger_writes(monkeypatch, tmp_path, backend):
+    harness = make_capture_harness(monkeypatch, tmp_path, dynamo=backend == "dynamo", megatron=backend == "megatron")
     first = assert_clean(harness.post("attempt", HISTORY))
     assert_clean(harness.post("attempt", HISTORY))  # A newer rejected response.
     before = harness.manifest("attempt")
@@ -331,12 +331,18 @@ def test_measurement_uses_same_candidate_without_ledger_writes(monkeypatch, tmp_
         "/ng-rollout/attempt/training-token-capture/context/measure",
         json={"input": HISTORY + first["output"] + [{"role": "user", "content": "next"}]},
     )
+    assert harness.manifest("attempt") == before
+    if backend == "megatron":
+        # Megatron's server has neither a tokenize route nor a measuring chat call, so no worker is asked.
+        assert response.status_code == 501, response.text
+        assert "external_staging_backend=megatron_worker" in response.json()["detail"]
+        assert calls == []
+        return
     assert response.status_code == 200, response.text
     assert response.json() == {"prompt_token_count": 19}
     assert len(calls) == 1
     assert calls[0][NG_CAPTURE_FIELD]["mode"] == "candidate"
     assert calls[0][NG_CAPTURE_FIELD]["parent_call_id"] == before.records[0].model_call_id
-    assert harness.manifest("attempt") == before
 
 
 @pytest.mark.parametrize("local_sink", [False, True])
@@ -1818,21 +1824,62 @@ def test_system_suffix_requires_worker_opt_in(monkeypatch, tmp_path, allow_syste
     assert admission.root_reason == (None if allow_system_suffix else "non_user_suffix")
 
 
-def test_megatron_worker_continues_a_candidate_only_where_the_message_roles_prove_the_cut(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "dialect, notes, roles",
+    [
+        (
+            # At its step limit the harness ends one request with a note in the model's name, which Gym forwards as a
+            # user message and leaves out of the source history, so the roles cannot prove that candidate's cut.
+            "chat/completions",
+            [False, False, True, False],
+            [
+                None,
+                ["user", "assistant", "user"],
+                ["user", "assistant", "user", "assistant", "user", "user"],
+                ["user", "assistant", "user", "assistant", "user", "assistant", "user"],
+            ],
+        ),
+        (
+            # A coding harness's tool-call chain: each request returns the previous call's tool output.
+            "responses",
+            [False, False, False],
+            [None, ["user", "assistant", "tool"], ["user", "assistant", "tool", "assistant", "tool"]],
+        ),
+    ],
+    ids=["chat", "responses-tool-calls"],
+)
+def test_megatron_worker_continues_a_candidate_only_where_the_message_roles_prove_the_cut(
+    monkeypatch, tmp_path, dialect, notes, roles
+):
     harness = make_capture_harness(monkeypatch, tmp_path, megatron=True)
     worker = NeMoGymAsyncOpenAI.create_chat_completion
-    roles = []
+    sent_roles = []
 
     async def recording_worker(client, **body):
-        roles.append(body["offload_params"].get(NG_MESSAGE_ROLES_FIELD))
-        return await worker(client, **body)
+        sent_roles.append(body["offload_params"].get(NG_MESSAGE_ROLES_FIELD))
+        payload = await worker(client, **body)
+        if dialect == "responses":
+            payload["choices"][0]["finish_reason"] = "tool_calls"
+            payload["choices"][0]["message"].update(
+                content=None,
+                tool_calls=[
+                    {
+                        "id": f"call-{len(sent_roles)}",
+                        "type": "function",
+                        "function": {"name": "ls", "arguments": "{}"},
+                    }
+                ],
+            )
+        return payload
 
     monkeypatch.setattr(NeMoGymAsyncOpenAI, "create_chat_completion", recording_worker)
-    path = "/ng-rollout/attempt/training-token-capture/v1/chat/completions"
+    path = f"/ng-rollout/attempt/training-token-capture/v1/{dialect}"
     history = [{"role": "user", "content": "question"}]
-    for index, note in enumerate([False, False, True, False]):
-        # At its step limit the harness ends one request with a note in the model's name, which Gym forwards as a
-        # user message and leaves out of the source history, so the roles cannot prove that candidate's cut.
+    for index, note in enumerate(notes):
+        if dialect == "responses":
+            (call,) = assert_clean(harness.client.post(path, json={"input": history}))["output"]
+            history += [call, {"type": "function_call_output", "call_id": call["call_id"], "output": f"turn {index}"}]
+            continue
         note_messages = [{"role": "assistant", "content": OPENCODE_MAX_STEPS_PROMPT}] if note else []
         served = assert_clean(harness.client.post(path, json={"messages": history + note_messages}))
         history += [
@@ -1842,18 +1889,17 @@ def test_megatron_worker_continues_a_candidate_only_where_the_message_roles_prov
 
     manifest = harness.manifest("attempt")
     assert not manifest.failures and not manifest.pending_call_ids
-    first, continued, rooted, after_root = manifest.records
-    assert [admission.mode for admission, _ in harness.worker_calls] == ["text", "candidate", "candidate", "candidate"]
-    assert roles == [
-        None,
-        ["user", "assistant", "user"],
-        ["user", "assistant", "user", "assistant", "user", "user"],
-        ["user", "assistant", "user", "assistant", "user", "assistant", "user"],
-    ]
+    assert [admission.mode for admission, _ in harness.worker_calls] == ["text"] + ["candidate"] * (len(notes) - 1)
+    assert sent_roles == roles
     assert all(record.custody == "held" and record.chain_hash is None for record in manifest.records)
-    assert (continued.parent_call_id, continued.prev_len) == (first.model_call_id, first.cum_len)
-    assert harness.worker_calls[2][0].parent_call_id == continued.model_call_id
-    assert (rooted.parent_call_id, rooted.root_reason) == (None, "worker_rooted")
-    # The call the worker rooted anchors the next chain.
-    assert harness.worker_calls[3][0].staging_chain == [rooted.staging_key]
-    assert (after_root.parent_call_id, after_root.prev_len) == (rooted.model_call_id, rooted.cum_len)
+    parent, chain = None, []
+    for (admission, _), record, note in zip(harness.worker_calls, manifest.records, notes, strict=True):
+        # Gym proposes each later call as its predecessor's continuation; the worker roots one the roles do not prove.
+        parent_call_id = None if parent is None else parent.model_call_id
+        assert (admission.parent_call_id, admission.staging_chain) == (parent_call_id, chain)
+        if parent is None or note:
+            assert (record.parent_call_id, record.root_reason) == (None, "worker_rooted" if note else "first_call")
+            chain = []
+        else:
+            assert (record.parent_call_id, record.prev_len) == (parent.model_call_id, parent.cum_len)
+        parent, chain = record, chain + [record.staging_key]

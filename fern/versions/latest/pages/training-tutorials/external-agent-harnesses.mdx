@@ -430,6 +430,9 @@ For compaction-aware training with a compatible framework worker, enable
 `token_id_capture.parent_resolution: source_history` together with `external_staging: true`,
 `external_staging_backend` set to `vllm_worker`, `dynamo_worker` or `megatron_worker`, and
 `rebuild_response: false`.
+With `megatron_worker`, also set `external_staging_custody: held` for Megatron RL's worker, which answers
+held receipts only; under the default `staged` custody every captured call fails. Context measurement is
+not available with `megatron_worker`, so a context-managing agent's token-budget guards cannot be used there.
 See [Source-history continuity and context compaction](/main/model-server/model-call-capture#source-history-continuity-and-context-compaction)
 for configuration prerequisites, supported APIs, measurement, and admission closure.
 

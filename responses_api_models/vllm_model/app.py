@@ -1196,8 +1196,20 @@ class VLLMModel(SimpleResponsesAPIModel):
         app = super().setup_webserver()
         config = token_capture_config(self.server_client.global_config_dict)
         if config.token_id_capture.parent_resolution == "source_history":
-            app.post("/context/measure")(self.measure_context)
+            app.post("/context/measure")(
+                self.refuse_context_measurement
+                if config.token_id_capture.external_staging_backend == "megatron_worker"
+                else self.measure_context
+            )
         return app
+
+    @staticmethod
+    async def refuse_context_measurement() -> None:
+        """Megatron's inference server has no tokenize route and no measuring chat call."""
+        raise HTTPException(
+            status_code=501,
+            detail="context measurement is not served by token_id_capture.external_staging_backend=megatron_worker",
+        )
 
     async def measure_context(self, request: Request, body: dict = Body()) -> dict[str, int]:
         """Render through the generation admission path without writing capture state."""

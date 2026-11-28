@@ -151,10 +151,14 @@ token_id_capture:
 This requires a framework worker implementing Gym's capture protocol; stock vLLM alone is insufficient.
 For NeMo RL's engines behind a Dynamo frontend, set `external_staging_backend: dynamo_worker` instead; see
 [Token capture through Dynamo](/main/model-server/vllm#token-capture-through-dynamo).
-For Megatron Inference, set `external_staging_backend: megatron_worker`. Its prompt preparer receives
-`offload_params` but not the messages, so a candidate admission also carries the roles of the converted
-messages, in order, as `offload_params.ng_message_roles`. A candidate whose message boundary the worker
-cannot prove from those roles becomes a new root, recorded as `worker_rooted`.
+For Megatron Inference, set `external_staging_backend: megatron_worker`. Megatron RL's worker keeps the
+tokens it generates and answers held receipts (ids and lengths only), so with that worker also set
+`external_staging_custody: held`. Under the default `staged` custody Gym refuses those receipts and every
+captured call fails. Its prompt preparer receives `offload_params` but not the messages, so a candidate
+admission also carries the roles of the converted messages, in order, as `offload_params.ng_message_roles`.
+A candidate whose message boundary the worker cannot prove from those roles becomes a new root, recorded as
+`worker_rooted`. Megatron's inference server cannot measure context, so `/context/measure` (below) is not
+available with `megatron_worker`.
 Keep the usual per-agent capture opt-in or `all_agents: true`. `rebuild_response: false` preserves
 ordinary rollout output for framework reconstruction instead of Gym's single-chain rebuilding.
 
@@ -206,7 +210,10 @@ Call it with a non-streaming Responses request containing
 explicit history. It returns `{"prompt_token_count": N}` using the same candidate and rendering
 path and rollout-based backend routing as generation, without registering an intent, writing capture
 records, or creating ledger files for an unused rollout. This is a count of
-that request, not a reservation against concurrent changes. Idempotent worker tokenization retains
+that request, not a reservation against concurrent changes. With `external_staging_backend: megatron_worker`
+the route answers HTTP 501 without calling the worker: Megatron's inference server has neither a tokenize
+route nor a measuring chat call, so the token-budget guards of a context-managing agent
+(`context_history.guards.max_total_tokens`) cannot be used there. Idempotent worker tokenization retains
 ordinary retries. Captured generation retries only failed connection setup, within the configured
 connection limit (three attempts by default); it never resends after uncertain delivery or an HTTP
 error response. Permanent authentication and quota errors still stop further calls to that endpoint.

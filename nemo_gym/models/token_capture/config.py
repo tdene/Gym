@@ -224,7 +224,9 @@ class TokenCaptureConfig(BaseModel):
             raise ValueError("allow_system_suffix requires parent_resolution=source_history")
         if block.allow_system_suffix and block.external_staging_backend != "vllm_worker":
             raise ValueError("allow_system_suffix requires external_staging_backend=vllm_worker")
-        # dynamo_worker is NeMo RL's vLLM engine behind Dynamo's frontend; the dialect measures through a chat call.
+        # Each backend's worker proves a candidate's message boundary before reusing its parent's tokens.
+        # /context/measure tokenizes on vllm_worker, makes a measuring chat call on dynamo_worker (NeMo RL's
+        # engine behind Dynamo's frontend) and refuses megatron_worker, whose server cannot measure.
         if block.parent_resolution == "source_history" and (
             not block.external_staging
             or block.external_staging_backend not in ("vllm_worker", "megatron_worker", "dynamo_worker")
