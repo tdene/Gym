@@ -1079,6 +1079,80 @@ def test_a_launch_elsewhere_calls_the_model_server_directly(tmp_path: Path, monk
     assert "relay" not in payload and _base_url(payload) == agent.resolve_model_base_url("policy_model", "r")
 
 
+GATEWAY = "https://gateway.example.com/gym/model"
+
+
+def test_a_relayed_launch_forwards_to_sandbox_model_base_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agent = OpenCodeFixture(tmp_path, monkeypatch).make_agent({})
+    agent.config.sandbox_model_base_url = GATEWAY
+
+    payload = agent._launch_payload(
+        _session_state(agent, tmp_path, keeps_processes=True),
+        NeMoGymResponseCreateParamsNonStreaming(input="p"),
+        prompt="p",
+        system="",
+    )
+
+    # OpenCode still calls the model relay on the sandbox's own loopback; the setting is where the relay forwards.
+    assert _base_url(payload) == "http://127.0.0.1:18431/v1"
+    assert payload["relay"]["upstream"] == f"{GATEWAY}/ng-rollout/r/v1"
+    [fallback] = payload["relay"]["fallback_env"]
+    name, value = fallback.split("=", 1)
+    assert name == "OPENCODE_CONFIG_CONTENT"
+    assert json.loads(value)["provider"]["nemo_gym"]["options"]["baseURL"] == f"{GATEWAY}/ng-rollout/r/v1"
+
+
+def test_a_launch_elsewhere_calls_sandbox_model_base_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agent = OpenCodeFixture(tmp_path, monkeypatch).make_agent({})
+    agent.config.sandbox_model_base_url = GATEWAY
+
+    payload = agent._launch_payload(
+        _session_state(agent, tmp_path, keeps_processes=False),
+        NeMoGymResponseCreateParamsNonStreaming(input="p"),
+        prompt="p",
+        system="",
+    )
+
+    assert "relay" not in payload and _base_url(payload) == f"{GATEWAY}/ng-rollout/r/v1"
+
+
+@pytest.mark.parametrize(
+    ("sandbox_model_base_url", "root"),
+    [(None, "http://127.0.0.1:1"), (GATEWAY, GATEWAY)],
+    ids=["registered", "sandbox_model_base_url"],
+)
+async def test_a_take_over_points_the_relay_at_the_sandbox_model_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sandbox_model_base_url: str | None, root: str
+) -> None:
+    """After a restore the relay forwards to the address the replacement attempt gives a sandbox."""
+    agent = OpenCodeFixture(tmp_path, monkeypatch).make_agent({})
+    agent.config.sandbox_model_base_url = sandbox_model_base_url
+    state = _session_state(agent, tmp_path, keeps_processes=True)
+    state.launch_count = 1
+    state.adoption = RestoredLaunch(pause_seq=1, identity="10.20")
+    pointed: list[str] = []
+    events: list[str] = []
+    _relaunching(monkeypatch, events)
+
+    async def point_relay(self: OpenCodeSandboxSession, upstream: str) -> None:
+        pointed.append(upstream)
+
+    async def adopt(self: OpenCodeSandboxSession, **kwargs: Any) -> str:
+        self.session.launch_started = True
+        self.session.cleanup = {"stopped": False, "cleanup_confirmed": True, "return_code": 0}
+        return ""
+
+    monkeypatch.setattr(OpenCodeSandboxSession, "point_relay", point_relay)
+    monkeypatch.setattr(OpenCodeSandboxSession, "adopt", adopt)
+
+    await agent._run_launches(
+        state, MagicMock(), lambda: {"command": ["opencode", "run"]}, prompt="fix the bug", timeout=10, deadline=None
+    )
+
+    assert pointed == [f"{root}/ng-rollout/r/v1"]
+    assert events == []
+
+
 async def test_staging_a_relayed_launch_writes_the_relay_endpoint_and_its_runner_parameters(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

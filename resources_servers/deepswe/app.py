@@ -446,7 +446,7 @@ class DeepSWEResourcesServer(SandboxSessionResourcesServer):
         if target in {"0.0.0.0", "127.0.0.1", "::", "::1", "localhost"}:
             raise ValueError(
                 f"DeepSWE task sandboxes cannot reach loopback model host {target!r}; "
-                "set NEMO_GYM_SANDBOX_MODEL_BASE_URL or launch Gym with use_absolute_ip=true"
+                "launch Gym with use_absolute_ip=true"
             )
         return target
 

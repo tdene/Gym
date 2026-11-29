@@ -897,6 +897,22 @@ class TestRolloutObservability:
         assert env["OPENAI_API_KEY"] == "EMPTY"  # pragma: allowlist secret
         assert agent.config.opencode_config == opencode_config
 
+    def test_local_cli_keeps_the_registered_model_address(self, tmp_path: Path) -> None:
+        """``sandbox_model_base_url`` is what a sandbox is told; the CLI on the Gym host calls the model server."""
+        agent = _make_agent(
+            model_server=ModelServerRef(type="responses_api_models", name="policy"),
+            sandbox_model_base_url="https://gateway.example.com/gym/model",
+        )
+
+        with patch.object(OpenCodeAgent, "resolve_model_base_url", return_value="http://policy/ng-rollout/1-2/v1"):
+            agent._write_opencode_config(tmp_path, "1-2")
+            env = agent._env(str(tmp_path), "1-2")
+
+        written = (tmp_path / "opencode.json").read_text()
+        assert json.loads(written)["provider"]["nemo"]["options"]["baseURL"] == "http://policy/ng-rollout/1-2/v1"
+        assert env["OPENAI_BASE_URL"] == "http://policy/ng-rollout/1-2/v1"
+        assert "gateway.example.com" not in written
+
     @pytest.mark.parametrize("mode", ["append", "replace"])
     def test_padding_is_not_reported_as_artifact_evidence(self, tmp_path: Path, mode) -> None:
         _, usage = parse_opencode_session(tmp_path / "missing.db")
@@ -1274,6 +1290,41 @@ def test_system_prompt_mode_is_validated(mode) -> None:
         _config(system_prompt_mode="invalid")
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, None),
+        ("", None),
+        ("   ", None),
+        ("http://10.0.0.5:8000", "http://10.0.0.5:8000"),
+        ("http://10.0.0.5:8000/v1", "http://10.0.0.5:8000"),
+        (" https://gateway.example.com/gym/model/ ", "https://gateway.example.com/gym/model"),
+        ("https://gateway.example.com/gym/model/v1/", "https://gateway.example.com/gym/model"),
+    ],
+)
+def test_sandbox_model_base_url_is_the_address_without_the_v1_suffix(value: str | None, expected: str | None) -> None:
+    assert _config(sandbox_model_base_url=value).sandbox_model_base_url == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "gateway.example.com:8000",
+        "ftp://gateway.example.com",
+        "https://",
+        "https://gateway.example.com/model?key=value",
+        "https://gateway.example.com/model#part",
+        "https://gateway.example.com:80a/model",
+        "https://gateway.example.com:99999/model",
+        "https://user:secret@gateway.example.com/model",
+        "https://token@gateway.example.com/model",
+    ],
+)
+def test_sandbox_model_base_url_must_be_a_plain_http_url(value: str) -> None:
+    with pytest.raises(ValueError, match="sandbox_model_base_url must be an HTTP"):
+        _config(sandbox_model_base_url=value)
+
+
 class TestConfigYaml:
     def test_module_parses(self) -> None:
         app_path = Path(__file__).resolve().parent.parent / "app.py"
@@ -1282,6 +1333,7 @@ class TestConfigYaml:
     @pytest.mark.parametrize("training_capture", [None, False, True])
     def test_config_yaml_parses(self, monkeypatch: pytest.MonkeyPatch, training_capture: bool | None) -> None:
         monkeypatch.chdir(Path(__file__).resolve().parents[3])
+        monkeypatch.delenv("NEMO_GYM_SANDBOX_MODEL_BASE_URL", raising=False)
         cfg_path = Path(__file__).resolve().parent.parent / "configs" / "opencode_agent.yaml"
         _, configs = GlobalConfigDictParser().load_extra_config_paths([str(cfg_path)])
         data = OmegaConf.to_container(OmegaConf.merge(*configs, {"policy_model_name": "test-model"}), resolve=True)
@@ -1300,6 +1352,7 @@ class TestConfigYaml:
         assert config.session_close_timeout_seconds == 60
         assert config.resources_server is None
         assert config.model_server.name == "policy_model"
+        assert config.sandbox_model_base_url is None
         assert config.opencode_config["permission"]["bash"]["*"] == "allow"
         assert config.opencode_config["permission"]["bash"]["*git submodule update*"] == "deny"
         permission = config.opencode_config["permission"]
@@ -1316,6 +1369,30 @@ class TestConfigYaml:
             agent.base_url_for_run("http://model", {"_ng_task_index": 0, "_ng_rollout_index": 0})
             == f"http://model/ng-rollout/0-0{capture_path}"
         )
+
+    @pytest.mark.parametrize(
+        ("variable", "expected"),
+        [
+            (None, None),
+            ("", None),
+            ("https://gateway.example.com/gym/model/v1", "https://gateway.example.com/gym/model"),
+        ],
+        ids=("unset", "blank", "set"),
+    )
+    def test_base_config_reads_sandbox_model_base_url_from_the_environment(
+        self, monkeypatch: pytest.MonkeyPatch, variable: str | None, expected: str | None
+    ) -> None:
+        """Configs that include opencode_agent.yaml take the address from the launch environment."""
+        if variable is None:
+            monkeypatch.delenv("NEMO_GYM_SANDBOX_MODEL_BASE_URL", raising=False)
+        else:
+            monkeypatch.setenv("NEMO_GYM_SANDBOX_MODEL_BASE_URL", variable)
+        base_config = OmegaConf.load(Path(__file__).resolve().parent.parent / "configs" / "opencode_agent.yaml")
+        agent_block = base_config.opencode_agent.responses_api_agents.opencode_agent
+
+        config = _config(sandbox_model_base_url=agent_block.sandbox_model_base_url)
+
+        assert config.sandbox_model_base_url == expected
 
 
 @pytest.mark.parametrize(

@@ -34,10 +34,13 @@ from nemo_gym.core import (
     PROVIDER_OOM_KILLED,
     EpisodeId,
     MediaFile,
+    ModelCallSampling,
     NeMoGymResponseCreateParamsNonStreaming,
     NgFailureEvent,
     SandboxFailureDetails,
     TaskId,
+    encode_model_sampling,
+    model_sampling_context,
 )
 from nemo_gym.data.tasks.harbor import load_task, materialize_task
 from nemo_gym.sandbox import SandboxHandle
@@ -1486,6 +1489,72 @@ def test_token_capture_routes_every_opencode_model_call_to_the_rollout(setup):
     )
 
 
+GATEWAY = "https://gateway.example.com/gym/model"
+POLICY_MODEL_SERVER = {"policy": {"responses_api_models": {"openai_model": {"host": "model.example", "port": 9000}}}}
+TOKEN_CAPTURE_ON = {"token_id_capture": {"enabled": True, "all_agents": True}}
+
+
+@pytest.mark.parametrize(
+    ("global_config", "rollout_path"),
+    [
+        ({}, "/ng-rollout/opencode-smoke-a2"),
+        (TOKEN_CAPTURE_ON, "/ng-rollout/opencode-smoke-a2/training-token-capture"),
+        (TOKEN_CAPTURE_ON, "/ng-rollout/opencode-smoke-a2"),
+    ],
+    ids=["plain", "training-capture", "training-capture-skipped"],
+)
+def test_sandbox_model_base_url_is_the_model_address_opencode_is_given(setup, global_config, rollout_path):
+    agent, sandbox = setup
+    agent.config.sandbox_model_base_url = GATEWAY
+    agent.server_client.global_config_dict = OmegaConf.create(POLICY_MODEL_SERVER | global_config)
+    with TestClient(agent.setup_webserver()) as client:
+        client.post("/v1/agent_sessions", json=seed().model_dump(mode="json")).raise_for_status()
+        result = client.post(f"{rollout_path}/v1/responses", json={"input": "task"})
+        assert result.status_code == 200, result.text
+        params = sandbox.params()
+    config = json.loads(params["env"]["OPENCODE_CONFIG_CONTENT"])
+    # The gateway's own path comes first, then the rollout prefix the registered address would carry.
+    assert config["provider"]["nemo_gym"]["options"]["baseURL"] == f"{GATEWAY}{rollout_path}/v1"
+    # Nothing the sandbox is given names the address the model server is registered under.
+    assert "model.example" not in json.dumps(params)
+
+
+@pytest.mark.parametrize(
+    ("context", "trace_context", "marker"),
+    [
+        ("plain", True, "/ng-rollout/r/v1"),
+        ("training-capture", True, "/ng-rollout/r/training-token-capture/v1"),
+        ("sampling", True, "/ng-sampling/"),
+        ("trace", True, "/ng-trace/"),
+        ("sampling-and-trace-left-out", False, "/ng-rollout/r/v1"),
+    ],
+    ids=["plain", "training-capture", "sampling", "trace", "sampling-and-trace-left-out"],
+)
+def test_the_sandbox_model_url_carries_every_segment_of_the_registered_url(
+    setup, monkeypatch, context, trace_context, marker
+):
+    """The two branches of ``_sandbox_model_url`` must not drift: with the setting, the URL is the setting followed by
+    exactly the path of the URL built from the registered address, in every request context that adds a segment."""
+    agent, _ = setup
+    registered_root = "http://model.example:9000"
+    if context == "training-capture":
+        agent.server_client.global_config_dict = OmegaConf.create(POLICY_MODEL_SERVER | TOKEN_CAPTURE_ON)
+    segment = encode_model_sampling(ModelCallSampling(temperature=0.5)) if "sampling" in context else None
+    if "trace" in context:
+        monkeypatch.setattr(
+            "nemo_gym.client.server_client.trace_context_path_segment",
+            lambda: "/ng-trace/00-" + "a" * 32 + "-" + "b" * 16 + "-01",
+        )
+    with model_sampling_context(segment):
+        registered = agent.resolve_model_base_url("policy", "r", trace_context=trace_context)
+        agent.config.sandbox_model_base_url = GATEWAY
+        given = agent._sandbox_model_url("r", trace_context=trace_context)
+    assert registered.startswith(registered_root) and marker in registered
+    assert given == GATEWAY + registered.removeprefix(registered_root)
+    if not trace_context:
+        assert "/ng-sampling/" not in given and "/ng-trace/" not in given
+
+
 def test_with_token_capture_a_seed_accepts_build_steps(setup):
     agent, sandbox = setup
     # Capture recognizes OpenCode's step-limit note (harness_notes), so the step limit and capture go together.
@@ -2424,6 +2493,85 @@ def test_owned_sandbox_egress_allows_only_model_and_granted_tool_hosts(setup, ne
         assert policy is None
     else:
         assert policy == {"defaultAction": "deny", "egress": [{"action": "allow", "target": host} for host in allowed]}
+
+
+@pytest.mark.parametrize(
+    ("network_access", "allowed"),
+    [
+        ("model_only", ["gateway.example.com"]),
+        ("model_and_tools", ["docs.example", "gateway.example.com", "resources.example"]),
+    ],
+)
+def test_owned_sandbox_egress_allows_the_host_of_sandbox_model_base_url(setup, network_access, allowed):
+    agent, sandbox = setup
+    agent.config.sandbox_provider = "agent-provider"
+    agent.config.sandbox_config = {"image": "test-image", "workdir": "/workspace"}
+    agent.config.network_access = network_access
+    agent.config.sandbox_model_base_url = GATEWAY
+    sandbox.expected_workdir = "/workspace"
+    sandbox.start = AsyncMock()
+    module = "responses_api_agents.opencode_agent.app"
+    with (
+        patch(f"{module}.AsyncSandbox", return_value=sandbox),
+        patch(f"{module}.create_provider", return_value=SimpleNamespace(name="opensandbox", aclose=AsyncMock())),
+        # The model server's own address need not be one a sandbox can reach, so it is not looked up.
+        patch.object(
+            OpenCodeAgent,
+            "resolve_model_base_url",
+            side_effect=AssertionError("the registered address must not be looked up"),
+        ),
+        TestClient(agent.setup_webserver()) as client,
+    ):
+        created = client.post("/v1/agent_sessions", json=owned_seed_with_several_grants(required=False))
+        assert created.status_code == 200, created.text
+    policy = sandbox.start.await_args.args[0].provider_options.get("network_policy")
+    assert policy == {"defaultAction": "deny", "egress": [{"action": "allow", "target": host} for host in allowed]}
+
+
+@pytest.mark.parametrize("network_access", ["model_only", "model_and_tools"])
+def test_loopback_sandbox_model_base_url_under_restricted_network_access_is_a_terminal_seed_refusal(
+    setup, network_access
+):
+    agent, sandbox = setup
+    agent.config.sandbox_provider = "agent-provider"
+    agent.config.sandbox_config = {"image": "test-image", "workdir": "/workspace"}
+    agent.config.network_access = network_access
+    agent.config.sandbox_model_base_url = "http://127.0.0.1:9000"
+    provider = SimpleNamespace(name="opensandbox", aclose=AsyncMock())
+    body = owned_seed_with_several_grants(required=False)
+    module = "responses_api_agents.opencode_agent.app"
+    with (
+        patch(f"{module}.AsyncSandbox") as factory,
+        patch(f"{module}.create_provider", return_value=provider),
+        TestClient(agent.setup_webserver()) as client,
+    ):
+        refused = client.post("/v1/agent_sessions", json=body)
+    # Another attempt cannot fix it, and the error names the setting to change, not the model server's bind address.
+    assert refused.status_code == 422, refused.text
+    assert "sandbox_model_base_url 'http://127.0.0.1:9000' is not an address" in refused.json()["detail"]
+    assert "use_absolute_ip" not in refused.text
+    factory.assert_not_called()
+    provider.aclose.assert_awaited_once()
+    assert body["agent_session_id"] not in agent._session_records
+
+
+def test_loopback_sandbox_model_base_url_is_accepted_when_the_sandbox_keeps_its_providers_network(setup):
+    """With ``inherit`` nothing is restricted, and a sandbox on the Gym host's network reaches a loopback address."""
+    agent, sandbox = setup
+    agent.config.sandbox_provider = "agent-provider"
+    agent.config.sandbox_config = {"image": "test-image", "workdir": "/workspace"}
+    agent.config.sandbox_model_base_url = "http://127.0.0.1:9000"
+    sandbox.expected_workdir = "/workspace"
+    sandbox.start = AsyncMock()
+    module = "responses_api_agents.opencode_agent.app"
+    with (
+        patch(f"{module}.AsyncSandbox", return_value=sandbox),
+        patch(f"{module}.create_provider", return_value=SimpleNamespace(name="opensandbox", aclose=AsyncMock())),
+        TestClient(agent.setup_webserver()) as client,
+    ):
+        created = client.post("/v1/agent_sessions", json=owned_seed_with_several_grants(required=False))
+        assert created.status_code == 200, created.text
+    assert "network_policy" not in sandbox.start.await_args.args[0].provider_options
 
 
 @pytest.mark.parametrize("network_access", ["model_only", "model_and_tools"])

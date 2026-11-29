@@ -34,7 +34,6 @@ from tempfile import TemporaryDirectory
 from time import monotonic, time
 from traceback import format_exc
 from typing import Any, ClassVar, Dict, List, Literal, NamedTuple, Optional
-from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 from fastapi import Request
@@ -118,6 +117,7 @@ from responses_api_agents.opencode_agent.runtime import (
     OPENCODE_VERSION,
     apply_observability_patch,
     command_failure_reason,
+    normalize_sandbox_model_base_url,
 )
 
 
@@ -561,35 +561,14 @@ class OpenCodeSandboxedAgentConfig(BaseResponsesAPIAgentConfig):
     resources_server: ResourcesServerRef
     model_server: ModelServerRef
     # The model server's address as the sandbox sees it, for a sandbox that cannot reach the address the model
-    # server is registered under: a relay, tunnel or gateway that forwards to that same model server. The
-    # run's rollout prefix and ``/v1`` are appended to it as they are to the registered address.
+    # server is registered under: a gateway, tunnel or reverse proxy that forwards to that same model server.
+    # The run's rollout prefix and ``/v1`` are appended to it as they are to the registered address.
     sandbox_model_base_url: str | None = None
 
     @field_validator("sandbox_model_base_url")
     @classmethod
-    def normalize_sandbox_model_base_url(cls, value: str | None) -> str | None:
-        if value is None or not value.strip():
-            return None
-        parsed = urlsplit(value.strip())
-        try:
-            parsed.port  # urlsplit checks the port only when it is read
-            port_is_valid = True
-        except ValueError:
-            port_is_valid = False
-        if (
-            parsed.scheme not in {"http", "https"}
-            or not parsed.hostname
-            or not port_is_valid
-            or parsed.query
-            or parsed.fragment
-        ):
-            raise ValueError("sandbox_model_base_url must be an HTTP(S) URL without a query or fragment")
-        # This is the model server's address as seen by the sandbox, not the
-        # /v1 endpoint. Accept either form to match other sandboxed agents.
-        path = parsed.path.rstrip("/")
-        if path.endswith("/v1"):
-            path = path[:-3]
-        return urlunsplit((parsed.scheme, parsed.netloc, path, "", "")).rstrip("/")
+    def _normalize_sandbox_model_base_url(cls, value: str | None) -> str | None:
+        return normalize_sandbox_model_base_url(value)
 
     opencode_version: str = OPENCODE_VERSION
     remote_opencode_install_script_path: Optional[str] = None
@@ -848,7 +827,7 @@ class OpenCodeSandboxedAgent(SimpleResponsesAPIAgent):
                 # The shared message advises moving the model server's bind address, which cannot help here.
                 raise ValueError(
                     f"sandbox_model_base_url {override!r} is not an address a sandbox with restricted network "
-                    "access can reach; set it to the relay's sandbox-reachable address"
+                    "access can reach; set it to an address that sandbox can reach"
                 ) from error
         return override
 

@@ -37,7 +37,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException, Request
 from openai.types.responses.response import IncompleteDetails
-from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, model_validator
+from pydantic import ConfigDict, Field, JsonValue, PrivateAttr, field_validator, model_validator
 
 from nemo_gym.agents import (
     AGENT_OUTCOME_METADATA_KEY,
@@ -75,6 +75,7 @@ from nemo_gym.agents import (
     stop_and_confirm_cleanup,
     verification_failure_fields,
 )
+from nemo_gym.client import apply_rollout_prefix
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
     AGENT_ROUTE_FAILED,
@@ -119,7 +120,7 @@ from nemo_gym.trajectory import (
     SandboxObservation,
     TrajectoryRecord,
 )
-from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint
+from nemo_gym.utils import is_nemo_gym_fastapi_entrypoint, reachable_host
 from responses_api_agents.opencode_agent.artifacts import (
     _assistant_part_items,
     _empty_answer_part,
@@ -160,6 +161,7 @@ from responses_api_agents.opencode_agent.runtime import (
     UNRESTRICTED_IMAGE_ATTACHMENT,
     apply_observability_patch,
     command_failure_reason,
+    normalize_sandbox_model_base_url,
     opencode_major,
 )
 from responses_api_agents.opencode_agent.sandbox import (
@@ -827,12 +829,24 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     network_access: SandboxNetworkAccess = Field(
         default="inherit",
         description=(
-            "Egress of a sandbox OpenCode creates: `model_only` allows only the model server's host, "
+            "Egress of a sandbox OpenCode creates: `model_only` allows only the model server's host (the host of "
+            "`sandbox_model_base_url` when that is set), "
             "`model_and_tools` also each MCP grant's host. A restricted sandbox cannot download OpenCode, so set "
             "`sandbox_executable_path` (or use an image with the runtime already at the cache path). A borrowed task "
             "sandbox keeps its owner's network, so a session that borrows one rejects any other value than `inherit`."
         ),
     )
+    # Sandbox sessions only. The model server's address as the sandbox sees it, for a sandbox that cannot reach the
+    # address the model server is registered under: a gateway, tunnel or reverse proxy that forwards to that same
+    # model server. The rollout prefix and ``/v1`` are appended to it as they are to the registered address, and the
+    # model relay forwards to it. Local calls keep the registered address.
+    sandbox_model_base_url: str | None = None
+
+    @field_validator("sandbox_model_base_url")
+    @classmethod
+    def _normalize_sandbox_model_base_url(cls, value: str | None) -> str | None:
+        return normalize_sandbox_model_base_url(value)
+
     sandbox_install_timeout_seconds: float = Field(default=600, gt=0, allow_inf_nan=False)
     report_agent_sandbox_oom: bool = False
     # Connection and per-call timeout of a sandbox session's MCP tool grants. Unset, OpenCode connects within 30 s
@@ -1100,6 +1114,33 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         if self.config.model_server is None:
             return ""
         return self.resolve_model_base_url(self.config.model_server.name, rollout_id)
+
+    def _sandbox_model_url(
+        self, rollout_id: str | None = None, *, trace_context: bool = True, require_reachable: bool = False
+    ) -> str:
+        """The model server's ``/v1`` URL that code inside the sandbox is given.
+
+        Unset, the registered address, as ``resolve_model_base_url`` builds it. With ``sandbox_model_base_url``, the
+        setting followed by the same rollout prefix, sampling and trace segments and ``/v1``. The local CLI runs on
+        the Gym host and uses ``_resolve_model_base_url`` instead. ``require_reachable`` refuses a setting that a
+        sandbox with restricted egress cannot reach.
+        """
+        override = self.config.sandbox_model_base_url
+        if override is None:
+            return self.resolve_model_base_url(self.config.model_server.name, rollout_id, trace_context=trace_context)
+        if require_reachable:
+            try:
+                reachable_host(override)
+            except ValueError as error:
+                # The shared message advises moving the model server's bind address, which cannot help here.
+                raise AgentSeedRejectedError(
+                    f"sandbox_model_base_url {override!r} is not an address a sandbox with restricted network "
+                    "access can reach; set it to an address that sandbox can reach"
+                ) from error
+        prefixed = apply_rollout_prefix(
+            override, rollout_id, token_capture=self._token_id_capture_enabled(), trace_context=trace_context
+        )
+        return f"{prefixed}/v1"
 
     def _effective_model(self) -> str:
         return f"nemo/{self.config.model}" if self.config.model_server else self.config.model
@@ -2021,7 +2062,9 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                     spec,
                     network_access=self.config.network_access,
                     provider=provider,
-                    model_base_url=self.resolve_model_base_url(self.config.model_server.name, trace_context=False),
+                    model_base_url=self._sandbox_model_url(
+                        trace_context=False, require_reachable=self.config.network_access != "inherit"
+                    ),
                     tool_urls=[
                         str(access.connection.url)
                         for access in self.effective_tool_accesses(body)
@@ -3060,7 +3103,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 adoption.pause_seq,
             )
         else:
-            upstream = self.resolve_model_base_url(self.config.model_server.name, state.request.episode_id.capture_key)
+            upstream = self._sandbox_model_url(state.request.episode_id.capture_key)
             await state.point_relay(upstream)
             LOG.info(
                 "OpenCode taking over a restored launch: session %s, launch %d, pause %d, relay generation %d",
@@ -3153,7 +3196,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         self, state: OpenCodeSandboxSession, body: NeMoGymResponseCreateParamsNonStreaming, *, prompt: str, system: str
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, list[str]]]:
         """The OpenCode 1 configuration, the runner payload and the MCP grants of one activation."""
-        base_url = self.resolve_model_base_url(self.config.model_server.name, state.request.episode_id.capture_key)
+        base_url = self._sandbox_model_url(state.request.episode_id.capture_key)
         # The Gym model server substitutes its own model; the ID OpenCode sends selects its model-family prompts.
         model_id = self.config.sandbox_model_id
         model: dict[str, Any] = {"interleaved": {"field": self.config.interleaved_reasoning_field}}
@@ -3247,7 +3290,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         launch_config = config
         if state.keeps_processes:
             # OpenCode calls the model through the relay, which a restore re-points; without a relay in the sandbox,
-            # the runner's fallback environment points it at the model server directly.
+            # the runner's fallback environment points it at ``base_url`` itself.
             relay_url = f"http://127.0.0.1:{self.config.sandbox_model_relay_port}/v1"
             provider = config["provider"]["nemo_gym"]
             launch_config = {
@@ -3290,7 +3333,7 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         environment and receipt files, the request sampling, the MCP grants to check, the activation that prefixes
         ``X-Session-Id`` in continuation sessions, and, with model-call capture on, the file for its call labels.
         """
-        base_url = self.resolve_model_base_url(self.config.model_server.name, state.request.episode_id.capture_key)
+        base_url = self._sandbox_model_url(state.request.episode_id.capture_key)
         directory = state.session.session_dir
         mcp_servers: dict[str, Any] = {}
         mcp_grants: dict[str, list[str]] = {"required": [], "optional": []}

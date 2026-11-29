@@ -1137,6 +1137,8 @@ class TestOpenCodeSandboxedAgent:
             "https://gateway.example.com/model#part",
             "https://gateway.example.com:80a/model",
             "https://gateway.example.com:99999/model",
+            "https://user:secret@gateway.example.com/model",
+            "https://token@gateway.example.com/model",
         ],
     )
     def test_sandbox_model_base_url_must_be_a_plain_http_url(self, value: str) -> None:

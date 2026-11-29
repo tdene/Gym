@@ -103,7 +103,7 @@ single_agent_turn_legacy:
 ```
 
 Save as `run.yaml`, supply the model and sandbox provider settings in `env.yaml`,
-and use a model endpoint reachable from inside the sandbox:
+and use a model endpoint reachable from inside the sandbox (see [Model endpoint](#model-endpoint)):
 
 ```bash
 gym env start --config run.yaml --model-type openai_model
@@ -130,7 +130,8 @@ task files must use a Resources-owned sandbox. Missing access and provider is an
 error, never a fallback to local execution.
 
 `network_access: model_only` limits an agent-owned sandbox's egress to the model
-server's host; `model_and_tools` also allows the host of each MCP grant. Each
+server's host, or the host of `sandbox_model_base_url` when that is set;
+`model_and_tools` also allows the host of each MCP grant. Each
 allowed host is open on every port. The OpenSandbox policy is set when the sandbox
 is created, so a session that borrows a task sandbox rejects any value other than
 `inherit` (the default, the provider's network), and it cannot be combined with
@@ -322,6 +323,54 @@ HLE, HLE Diamond, GPQA and APEX Shortlist need no Environment Server setting: th
 Environment Servers grant the agent none. This agent rejects a required `direct_http` grant with a 422, so a
 benchmark whose Resources server serves its tools over direct HTTP does not pair with it.
 
+## Model endpoint
+
+In a sandbox session, OpenCode calls the Gym model server named by `model_server` at the
+address that server is registered under, so the server's request handling, model-call
+capture and training token capture apply to every call.
+
+Set `sandbox_model_base_url` only when the sandbox cannot reach that address, for
+example sandboxes on a cluster without a route to the Gym host. Point it at a gateway,
+tunnel or reverse proxy that forwards to the same model server. An optional `/v1` suffix
+is accepted, any path the forwarder serves the model server under is preserved, and Gym
+appends the rollout prefix and `/v1` to it as it does to the model server's own address.
+The forwarder must pass the rest of the path on unchanged: the rollout prefix is how the
+model server attributes and captures a call. A URL that bypasses the model server (such
+as a backend vLLM or API URL) skips its handling and capture.
+
+Configs that include `configs/opencode_agent.yaml`, the profiles under
+`configs/profiles/` among them, read the value from `NEMO_GYM_SANDBOX_MODEL_BASE_URL`,
+so it can be set at launch:
+
+```bash
+export NEMO_GYM_SANDBOX_MODEL_BASE_URL=https://gateway.example.com/gym/model
+```
+
+A config that defines the agent without including that file does not read the variable;
+set the key on its agent instead.
+
+The setting changes only what the sandbox is told:
+
+- **Local calls** run OpenCode on the Gym host and keep the registered address.
+- **A borrowed sandbox** keeps its owner's egress rule, and this setting does not change
+  it. A rule the owner builds from the model server's own address (`sandbox_network_access`,
+  `enforce_agent_no_network`, `task_network_policy`) blocks this URL unless the URL is on
+  that same host. Another host has to be allowed in the owner's configuration, and not every
+  owner has a setting for that.
+- **A sandbox the agent creates** under `network_access: model_only` or `model_and_tools`
+  allows this URL's host instead of the model server's, and the model server's own address
+  no longer has to be sandbox-reachable. A loopback value there refuses the seed with a 422.
+- **The model relay**, on a sandbox whose snapshots keep its processes, forwards to this
+  URL at launch and after a restore. OpenCode's own base URL stays the model relay's
+  loopback address. If the model relay does not come up, OpenCode calls this URL itself.
+
+MCP tool grants keep their servers' own addresses. A sandbox session has no setting for a
+model credential: OpenCode sends a placeholder API key, so the forwarder must accept the
+calls without a credential of its own, and a URL that carries credentials is refused. The
+forwarder must also pass request headers on unchanged: with model-call capture on, Gym's
+OpenCode plugin sends `X-Session-Id` and `X-OpenCode-Assistant-Message-Id`, which join each
+captured call to its activation and reply.
+
 ## Task-container settings
 
 These sandbox-session settings are off by default. They run OpenCode the way a harness started in
@@ -372,6 +421,7 @@ stricter, single-activation contract described above. The intentional difference
 | --- | --- | --- |
 | System text | Prepended to the user prompt; request `instructions` is not applied | Config/system/developer text and request `instructions` form an instructions file |
 | Provider name | `nemo` | `nemo_gym` (internal alias for the same Gym model server) |
+| `sandbox_model_base_url` | Ignored | The address OpenCode and the model relay are given for the model server |
 | `env`, `extra_args`, custom `command` | Applied | Rejected at seed, not silently ignored |
 | Request controls | Existing local compatibility behavior | `temperature` and `top_p` applied with OpenCode 1.17.11 and 1.19.6; `max_output_tokens` (a per-call limit) accepted when at least the configured limit; other controls rejected explicitly |
 

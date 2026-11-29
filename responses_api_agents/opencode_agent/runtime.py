@@ -5,6 +5,7 @@
 
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit, urlunsplit
 
 
 if TYPE_CHECKING:
@@ -89,3 +90,36 @@ def command_failure_reason(message: str, result: "SandboxExecResult") -> str:
         f"{message[:512]}; return_code={result.return_code}; error_type={str(result.error_type)[:128]}; "
         f"stdout_tail={repr(result.stdout or '')[-400:]}; stderr_tail={repr(result.stderr or '')[-400:]}"
     )
+
+
+def normalize_sandbox_model_base_url(value: str | None) -> str | None:
+    """The model server's address as a sandbox sees it, from a ``sandbox_model_base_url`` setting.
+
+    ``None`` or a blank value means unset. Trailing slashes and one trailing ``/v1`` are removed; any other path,
+    such as a reverse proxy's, is kept. Anything but an HTTP(S) URL with a host, a valid port and no credentials,
+    query or fragment raises ``ValueError``: the value is written into the sandbox, where the harness can read it.
+    """
+    if value is None or not value.strip():
+        return None
+    parsed = urlsplit(value.strip())
+    try:
+        parsed.port  # urlsplit checks the port only when it is read
+        port_is_valid = True
+    except ValueError:
+        port_is_valid = False
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or not port_is_valid
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("sandbox_model_base_url must be an HTTP(S) URL without credentials, a query or fragment")
+    # This is the model server's address as seen by the sandbox, not the
+    # /v1 endpoint. Accept either form to match other sandboxed agents.
+    path = parsed.path.rstrip("/")
+    if path.endswith("/v1"):
+        path = path[:-3]
+    return urlunsplit((parsed.scheme, parsed.netloc, path, "", "")).rstrip("/")

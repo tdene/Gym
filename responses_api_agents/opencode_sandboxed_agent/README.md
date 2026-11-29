@@ -71,8 +71,8 @@ address that server is registered under, so the server's request handling, model
 capture and training token capture apply to every call.
 
 Set `sandbox_model_base_url` only when the sandbox cannot reach that address, for
-example sandboxes on a cluster without a route to the Gym host. Point it at a relay,
-tunnel or gateway that forwards to the same model server. An optional `/v1` suffix is
+example sandboxes on a cluster without a route to the Gym host. Point it at a gateway,
+tunnel or reverse proxy that forwards to the same model server. An optional `/v1` suffix is
 accepted, any reverse-proxy path is preserved, and Gym appends the run's rollout prefix
 and `/v1` to it as it does to the model server's own address. A URL that bypasses the
 model server (such as a backend vLLM or API URL) skips its handling and capture.
@@ -93,13 +93,14 @@ What it does not cover:
 
 - **A sandbox lent by a resources server** keeps the egress rule that server gave it.
   Where such a rule is in force (`enforce_agent_no_network`, `task_network_policy`), it is
-  built from the model server's own address and must also allow this URL's host.
+  built from the model server's own address, so it blocks this URL unless the URL is on
+  that same host.
 - **This agent's own restricted `network_access`** does follow the setting: the allowlist
   names this URL's host instead of the model server's, and the model server's own address
   no longer has to be sandbox-reachable.
-- **Other agents.** `vibench_agent`, which extends this agent, has the setting.
-  `pi_sandboxed_agent` and the session harness [`opencode_agent`](../opencode_agent/README.md)
-  do not read it.
+- **Other agents.** `vibench_agent`, which extends this agent, has the setting, and so
+  does the session harness [`opencode_agent`](../opencode_agent/README.md#model-endpoint).
+  `pi_sandboxed_agent` does not read it.
 
 ## Per-row sandbox inputs
 

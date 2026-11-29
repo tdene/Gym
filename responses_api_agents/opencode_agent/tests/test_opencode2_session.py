@@ -30,6 +30,7 @@ from responses_api_agents.opencode_agent.tests.test_sandbox_extensions import (
     session_store,
 )
 from responses_api_agents.opencode_agent.tests.test_sandbox_sessions import (  # noqa: F401
+    GATEWAY,
     JPEG,
     JPEG_URI,
     PNG,
@@ -106,6 +107,19 @@ async def test_a_session_installs_the_pinned_release_and_runs_opencode_2_standal
     }
     # The store is read through the OpenCode 1 tables.
     assert sandbox.translations == [{}]
+
+
+@pytest.mark.parametrize(
+    ("sandbox_model_base_url", "root"),
+    [(None, "http://model.example:9000"), (GATEWAY, GATEWAY)],
+    ids=["registered", "sandbox_model_base_url"],
+)
+async def test_opencode_2_is_given_the_sandbox_model_url(opencode2, sandbox_model_base_url, root):
+    agent, sandbox = opencode2
+    agent.config.sandbox_model_base_url = sandbox_model_base_url
+    await episode(agent, sandbox)
+    _, config = launch_config(sandbox)
+    assert config["providers"]["nemo_gym"]["settings"]["baseURL"] == f"{root}/ng-rollout/opencode-smoke-a2/v1"
 
 
 def test_prompt_images_declare_image_input_and_turn_off_image_processing(opencode2):
