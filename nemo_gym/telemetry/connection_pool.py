@@ -5,6 +5,7 @@
 
 import logging
 import resource
+import socket
 import time
 from contextvars import ContextVar, Token
 from math import ceil
@@ -91,6 +92,27 @@ def _ephemeral_port_capacity() -> Optional[int]:
     return high - low + 1
 
 
+# The first source address of the loopback span in the client's socket factory (nemo_gym/client/http_client.py).
+_LOOPBACK_SOURCE_PROBE_ADDRESS = "127.0.0.2"
+
+
+def _loopback_sources_spread() -> bool:
+    """Whether this kernel binds a loopback source address the way the client's socket factory does.
+
+    With IP_BIND_ADDRESS_NO_PORT set, a bind to port 0 reserves no port.
+    """
+    bind_address_no_port = getattr(socket, "IP_BIND_ADDRESS_NO_PORT", None)
+    if bind_address_no_port is None:
+        return False
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.IPPROTO_IP, bind_address_no_port, 1)
+            sock.bind((_LOOPBACK_SOURCE_PROBE_ADDRESS, 0))
+    except OSError:
+        return False
+    return True
+
+
 def connection_pool_capacity(cfg: ConnectionPoolConfig, workers: int) -> ConnectionPoolCapacity:
     """Calculate aiohttp limits for one process, preserving explicit unlimited values."""
     if workers < 1:
@@ -154,6 +176,16 @@ def report_connection_pool_capacity(
 
     file_descriptors = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
     ephemeral_ports = _ephemeral_port_capacity()
+    # The client's socket factory spreads connections to 127.0.0.0/8 over source addresses where the kernel accepts
+    # IP_BIND_ADDRESS_NO_PORT and the address, and each source address has its own ephemeral ports.
+    loopback_sources_spread = _loopback_sources_spread()
+    loopback_sources_note = (
+        "Connections to 127.0.0.0/8 rotate over source addresses in it, each with its own ephemeral ports; "
+        "connections to any other destination, including a non-loopback address of this node, use one source "
+        "address. "
+        if loopback_sources_spread
+        else ""
+    )
     enforced_per_host = _effective_per_host_limit(total, per_host)
     capacity_message = (
         f"aiohttp connection pool capacity for this server/CLI process group: workers={workers} "
@@ -162,7 +194,8 @@ def report_connection_pool_capacity(
         f"effective_total={_display_limit(total)} effective_per_host={_display_limit(enforced_per_host)} "
         f"per_worker_per_host={_display_limit(per_host)} "
         f"intended_per_worker={intended} intended_per_host_per_worker={intended_per_host} "
-        f"file_descriptor_soft_limit={file_descriptors} ephemeral_ports_per_destination={ephemeral_ports}. "
+        f"file_descriptor_soft_limit={file_descriptors} ephemeral_ports_per_destination={ephemeral_ports} "
+        f"ipv4_loopback_sources_spread={loopback_sources_spread}. {loopback_sources_note}"
         "The aiohttp total limit is a scheduling limit, not a strict open-socket cap across multiple hosts."
     )
     if visible:
@@ -192,6 +225,7 @@ def report_connection_pool_capacity(
         pool_warnings.append(
             f"aggregate intended per-host concurrency {aggregate_intended_per_host} exceeds the approximate "
             f"per-destination ephemeral-port budget {ephemeral_ports}"
+            + (" for destinations outside 127.0.0.0/8" if loopback_sources_spread else "")
         )
     if pool_warnings:
         logger.warning(

@@ -182,7 +182,14 @@ as long as requests to more than one host are in flight. Pool waits are also not
 served: a new request that can reuse an idle pooled connection skips requests that are already
 waiting, and aiohttp wakes waiting hosts in random order, so a few requests can wait much longer than
 the backend latency. When sizing pools, keep file-descriptor, ephemeral-port, and downstream
-connection budgets in mind.
+connection budgets in mind. On Linux, Gym's shared client binds each connection to an IPv4 loopback
+destination (`127.0.0.0/8`) to the next source address in that range, so the local port range
+(`net.ipv4.ip_local_port_range`) limits each source address separately. Where the kernel refuses the
+`IP_BIND_ADDRESS_NO_PORT` socket option or the address, each client logs one warning and uses the
+default source address; the startup information line reports whether the kernel accepts the option
+and the first address of the range (`ipv4_loopback_sources_spread`). Connections to any other
+destination, including a non-loopback address of the same node, are still limited by the local port
+range per destination.
 
 Pool metrics require an active metrics exporter before the shared client is constructed.
 Gym server processes and the supervisor used by `gym eval run` initialize telemetry

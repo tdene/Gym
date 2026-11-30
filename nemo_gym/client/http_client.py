@@ -16,10 +16,13 @@
 
 import asyncio
 import atexit
+import itertools
 import json
+import logging
 import socket
 import time
 from collections.abc import Callable
+from ipaddress import IPv4Address
 from traceback import print_exc
 from typing import Any, NamedTuple, Optional, Type, Union, Unpack
 
@@ -67,6 +70,9 @@ from nemo_gym.utils.server_process import (
     get_nemo_gym_fastapi_num_workers,
     is_nemo_gym_fastapi_worker,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 _GLOBAL_AIOHTTP_CLIENT: Union[None, ClientSession] = None
@@ -224,13 +230,55 @@ def _set_tcp_keepalive(sock: socket.socket, idle_seconds: int, interval_seconds:
             sock.setsockopt(socket.IPPROTO_TCP, opt, opt_value)
 
 
+# Source addresses for connections to IPv4 loopback destinations: 127.0.0.2 through 127.255.255.254, that is
+# 127.0.0.0/8 without its network and broadcast addresses and without 127.0.0.1, which clients that bind no source
+# address share. The startup report probes the first one (nemo_gym/telemetry/connection_pool.py).
+_LOOPBACK_SOURCE_FIRST = int(IPv4Address("127.0.0.2"))
+_LOOPBACK_SOURCE_COUNT = int(IPv4Address("127.255.255.254")) - _LOOPBACK_SOURCE_FIRST + 1
+
+
+def _loopback_source_address(index: int) -> str:
+    """The source address of the `index`-th loopback connection, wrapping around at the end of the span."""
+    return str(IPv4Address(_LOOPBACK_SOURCE_FIRST + index % _LOOPBACK_SOURCE_COUNT))
+
+
 def _make_keepalive_socket_factory(
     idle_seconds: int,
     interval_seconds: int,
     probes: int,
 ):
+    # Linux keeps (source address, source port, destination) unique, so one source address holds at most the local
+    # port range of connections to one destination. A connection to an IPv4 loopback destination binds the next
+    # source address of the span instead. IP_BIND_ADDRESS_NO_PORT leaves the port to connect(): a plain bind to
+    # port 0 would reserve the port against every other connection.
+    bind_address_no_port = getattr(socket, "IP_BIND_ADDRESS_NO_PORT", None)
+    source_indices = itertools.count()
+    warned = False
+
     def factory(addr_info) -> socket.socket:
-        family, type_, proto, _canonname, _sockaddr = addr_info
+        nonlocal warned
+        family, type_, proto, _canonname, sockaddr = addr_info
+        if bind_address_no_port is not None and family == socket.AF_INET and IPv4Address(sockaddr[0]).is_loopback:
+            source = _loopback_source_address(next(source_indices))
+            sock = socket.socket(family=family, type=type_, proto=proto)
+            try:
+                sock.setsockopt(socket.IPPROTO_IP, bind_address_no_port, 1)
+                sock.bind((source, 0))
+            except OSError as error:
+                # Discarded, so a socket with the option but no source address is never returned.
+                sock.close()
+                if not warned:
+                    warned = True
+                    logger.warning(
+                        "Could not use loopback source address %s (%s): connections that fail this way use the "
+                        "default source address and its per-destination ephemeral-port budget. Further failures are "
+                        "not logged.",
+                        source,
+                        error,
+                    )
+            else:
+                _set_tcp_keepalive(sock, idle_seconds, interval_seconds, probes)
+                return sock
         sock = socket.socket(family=family, type=type_, proto=proto)
         _set_tcp_keepalive(sock, idle_seconds, interval_seconds, probes)
         return sock

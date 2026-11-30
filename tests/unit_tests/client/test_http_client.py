@@ -29,17 +29,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import errno
 import json
 import logging
 import multiprocessing
 import socket
+import struct
 import subprocess
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
+from ipaddress import IPv4Address
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 from aiohttp import (
     ClientConnectorError,
@@ -58,7 +62,7 @@ from aiohttp import (
 from multidict import CIMultiDict, CIMultiDictProxy
 from omegaconf import DictConfig
 from pydantic import ValidationError
-from pytest import CaptureFixture, LogCaptureFixture, MonkeyPatch, fail, mark, raises
+from pytest import CaptureFixture, LogCaptureFixture, MonkeyPatch, fail, mark, raises, skip
 from yarl import URL
 
 import nemo_gym.client.http_client
@@ -68,6 +72,7 @@ import nemo_gym.server_runtime.base_server
 from nemo_gym.client.http_client import (
     GlobalAIOHTTPAsyncClientConfig,
     _format_upstream_error_log,
+    _loopback_source_address,
     _make_keepalive_socket_factory,
     _set_tcp_keepalive,
     format_exception_with_response_body,
@@ -79,7 +84,11 @@ from nemo_gym.config.global_config import (
     NEMO_GYM_CONFIG_PATH_ENV_VAR_NAME,
 )
 from nemo_gym.telemetry import connection_pool
-from nemo_gym.telemetry.connection_pool import connection_pool_capacity, report_connection_pool_capacity
+from nemo_gym.telemetry.connection_pool import (
+    build_connection_pool_connector,
+    connection_pool_capacity,
+    report_connection_pool_capacity,
+)
 
 
 _TCP_KEEPALIVE_TEST_IDLE = 42
@@ -94,6 +103,17 @@ _TEST_ADDR_INFO = (
     "",
     ("203.0.113.1", 443),
 )
+
+
+_LOOPBACK_ADDR_INFO = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", 8000))
+
+
+# Linux's value of socket.IP_BIND_ADDRESS_NO_PORT, set where a test needs the option on any platform.
+_IP_BIND_ADDRESS_NO_PORT = 24
+
+
+# Linux 6.3: a socket's own local port range, low | high << 16 as an unsigned 32-bit integer.
+_IP_LOCAL_PORT_RANGE = 51
 
 
 def _return_exception_from_child_process(error: ClientResponseError) -> ClientResponseError:
@@ -906,22 +926,34 @@ class TestHTTPClient:
         finally:
             await client.close()
 
-    def test_keepalive_socket_factory_sets_keepalive_sockopts(self, monkeypatch: MonkeyPatch) -> None:
+    @mark.parametrize(
+        ("addr_info", "source"),
+        [
+            (_TEST_ADDR_INFO, None),
+            ((socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("::1", 8000, 0, 0)), None),
+            (_LOOPBACK_ADDR_INFO, "127.0.0.2"),
+            ((socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.8.9.10", 8000)), "127.0.0.2"),
+        ],
+        ids=["ipv4-non-loopback", "ipv6-loopback", "ipv4-loopback", "ipv4-loopback-outside-127.0.0.1"],
+    )
+    def test_keepalive_socket_factory_sets_keepalive_sockopts(
+        self, monkeypatch: MonkeyPatch, addr_info: tuple, source: str | None
+    ) -> None:
+        """Only an IPv4 loopback destination gets a source address, bound after IP_BIND_ADDRESS_NO_PORT is set."""
         mock_sock = MagicMock()
         socket_ctor_mock = MagicMock(return_value=mock_sock)
         monkeypatch.setattr(socket, "socket", socket_ctor_mock)
+        monkeypatch.setattr(socket, "IP_BIND_ADDRESS_NO_PORT", _IP_BIND_ADDRESS_NO_PORT, raising=False)
 
         factory = _make_keepalive_socket_factory(
             idle_seconds=_TCP_KEEPALIVE_TEST_IDLE,
             interval_seconds=_TCP_KEEPALIVE_TEST_INTERVAL,
             probes=_TCP_KEEPALIVE_TEST_PROBES,
         )
-        result = factory(_TEST_ADDR_INFO)
+        result = factory(addr_info)
 
         assert result is mock_sock
-        socket_ctor_mock.assert_called_once_with(
-            family=_TEST_ADDR_INFO[0], type=_TEST_ADDR_INFO[1], proto=_TEST_ADDR_INFO[2]
-        )
+        socket_ctor_mock.assert_called_once_with(family=addr_info[0], type=addr_info[1], proto=addr_info[2])
         mock_sock.setsockopt.assert_any_call(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         for opt_name, opt_value in (
             ("TCP_KEEPIDLE", _TCP_KEEPALIVE_TEST_IDLE),
@@ -931,6 +963,204 @@ class TestHTTPClient:
             opt = getattr(socket, opt_name, None)
             if opt is not None:
                 mock_sock.setsockopt.assert_any_call(socket.IPPROTO_TCP, opt, opt_value)
+        option = call.setsockopt(socket.IPPROTO_IP, _IP_BIND_ADDRESS_NO_PORT, 1)
+        if source is None:
+            assert option not in mock_sock.mock_calls
+            mock_sock.bind.assert_not_called()
+        else:
+            bind = call.bind((source, 0))
+            assert mock_sock.mock_calls.index(option) < mock_sock.mock_calls.index(bind)
+            mock_sock.bind.assert_called_once_with((source, 0))
+        mock_sock.close.assert_not_called()
+
+    def test_keepalive_socket_factory_rotates_loopback_source_addresses(self, monkeypatch: MonkeyPatch) -> None:
+        sockets = [MagicMock() for _ in range(4)]
+        monkeypatch.setattr(socket, "socket", MagicMock(side_effect=sockets))
+        monkeypatch.setattr(socket, "IP_BIND_ADDRESS_NO_PORT", _IP_BIND_ADDRESS_NO_PORT, raising=False)
+        monkeypatch.setattr(nemo_gym.client.http_client, "_LOOPBACK_SOURCE_COUNT", 3)
+
+        factory = _make_keepalive_socket_factory(
+            idle_seconds=_TCP_KEEPALIVE_TEST_IDLE,
+            interval_seconds=_TCP_KEEPALIVE_TEST_INTERVAL,
+            probes=_TCP_KEEPALIVE_TEST_PROBES,
+        )
+
+        assert [factory(_LOOPBACK_ADDR_INFO) for _ in sockets] == sockets
+        assert [sock.bind.call_args.args[0] for sock in sockets] == [
+            ("127.0.0.2", 0),
+            ("127.0.0.3", 0),
+            ("127.0.0.4", 0),
+            ("127.0.0.2", 0),
+        ]
+
+    @mark.parametrize(
+        ("index", "address"),
+        [
+            (2**24 - 4, "127.255.255.254"),
+            (2**24 - 3, "127.0.0.2"),
+            (2 * (2**24 - 3) + 1, "127.0.0.3"),
+        ],
+        ids=["last", "wraps-to-first", "second-wrap"],
+    )
+    def test_loopback_source_span_leaves_out_the_network_broadcast_and_default_addresses(
+        self, index: int, address: str
+    ) -> None:
+        """The span is 127.0.0.2 through 127.255.255.254: never 127.0.0.0, 127.0.0.1 or 127.255.255.255."""
+        assert _loopback_source_address(index) == address
+
+    @mark.parametrize("failure", ["option-missing", "option-refused", "bind-refused"])
+    def test_keepalive_socket_factory_falls_back_to_an_unbound_socket(
+        self, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture, failure: str
+    ) -> None:
+        """Without the option, or when the kernel refuses it or the address, the socket has neither option nor bind."""
+
+        def refuse_bind_address_no_port(level: int, option: int, value: int) -> None:
+            if (level, option) == (socket.IPPROTO_IP, _IP_BIND_ADDRESS_NO_PORT):
+                raise OSError(errno.ENOPROTOOPT, "Protocol not available")
+
+        sockets = [MagicMock() for _ in range(4)]
+        for sock in sockets:
+            if failure == "option-refused":
+                sock.setsockopt.side_effect = refuse_bind_address_no_port
+            elif failure == "bind-refused":
+                sock.bind.side_effect = OSError(errno.EADDRNOTAVAIL, "Cannot assign requested address")
+        monkeypatch.setattr(socket, "socket", MagicMock(side_effect=sockets))
+        if failure == "option-missing":
+            monkeypatch.delattr(socket, "IP_BIND_ADDRESS_NO_PORT", raising=False)
+        else:
+            monkeypatch.setattr(socket, "IP_BIND_ADDRESS_NO_PORT", _IP_BIND_ADDRESS_NO_PORT, raising=False)
+
+        factory = _make_keepalive_socket_factory(
+            idle_seconds=_TCP_KEEPALIVE_TEST_IDLE,
+            interval_seconds=_TCP_KEEPALIVE_TEST_INTERVAL,
+            probes=_TCP_KEEPALIVE_TEST_PROBES,
+        )
+        with caplog.at_level(logging.WARNING, logger="nemo_gym.client.http_client"):
+            results = [factory(_LOOPBACK_ADDR_INFO), factory(_LOOPBACK_ADDR_INFO)]
+
+        # Each attempt that the kernel refuses is closed and replaced by a fresh socket.
+        returned, discarded = (sockets[:2], []) if failure == "option-missing" else (sockets[1::2], sockets[::2])
+        assert results == returned
+        for sock in returned:
+            assert call.setsockopt(socket.IPPROTO_IP, _IP_BIND_ADDRESS_NO_PORT, 1) not in sock.mock_calls
+            sock.bind.assert_not_called()
+            sock.setsockopt.assert_any_call(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            sock.close.assert_not_called()
+        for sock in discarded:
+            sock.close.assert_called_once_with()
+            assert call.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) not in sock.mock_calls
+        # One warning per factory, naming the first address that could not be used.
+        warnings = [record for record in caplog.records if record.name == "nemo_gym.client.http_client"]
+        assert [record.getMessage().split(" (")[0] for record in warnings] == (
+            [] if failure == "option-missing" else ["Could not use loopback source address 127.0.0.2"]
+        )
+
+    @staticmethod
+    def _two_free_local_ports() -> int:
+        """The lower of two adjacent unbound ports in the system's local port range, where a socket's range must be."""
+        _low, high = (int(value) for value in Path("/proc/sys/net/ipv4/ip_local_port_range").read_text().split())
+        for _ in range(100):
+            with socket.socket() as lower, socket.socket() as upper:
+                lower.bind(("127.0.0.1", 0))
+                port = lower.getsockname()[1]
+                if port + 1 > high:
+                    continue
+                try:
+                    upper.bind(("127.0.0.1", port + 1))
+                except OSError:
+                    continue
+                return port
+        skip("no two adjacent free local ports")
+
+    @mark.skipif(sys.platform != "linux", reason="IP_LOCAL_PORT_RANGE and IP_BIND_ADDRESS_NO_PORT are Linux options")
+    @mark.parametrize("spreading", ["on", "option-missing", "option-refused", "bind-refused"])
+    async def test_twenty_loopback_connections_need_only_two_local_ports(
+        self, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture, spreading: str
+    ) -> None:
+        """Every client socket of Gym's connector and socket factory may use only two local ports.
+
+        Spread over source addresses, twenty connections to one loopback listener all open. From one source address
+        (without the option, or when the kernel refuses it or the address) the third fails with errno 99,
+        EADDRNOTAVAIL.
+        """
+        low = self._two_free_local_ports()
+        port_range = struct.pack("I", low | (low + 1) << 16)
+        with socket.socket() as probe:
+            try:
+                probe.setsockopt(socket.IPPROTO_IP, _IP_LOCAL_PORT_RANGE, port_range)
+            except OSError:
+                skip("the kernel has no IP_LOCAL_PORT_RANGE (Linux 6.3)")
+        if spreading == "option-missing":
+            monkeypatch.delattr(socket, "IP_BIND_ADDRESS_NO_PORT", raising=False)
+        elif spreading == "option-refused":
+            # An IPPROTO_IP option number Linux does not know, so setsockopt fails with ENOPROTOOPT.
+            monkeypatch.setattr(socket, "IP_BIND_ADDRESS_NO_PORT", 4242, raising=False)
+        elif not hasattr(socket, "IP_BIND_ADDRESS_NO_PORT"):
+            skip("this Python has no socket.IP_BIND_ADDRESS_NO_PORT")
+        elif spreading == "bind-refused":
+            # A documentation address (192.0.2.0/24) the node does not carry: the option is set, then the bind fails.
+            foreign = "192.0.2.1"
+            with socket.socket() as probe:
+                try:
+                    probe.bind((foreign, 0))
+                except OSError:
+                    pass
+                else:
+                    skip(f"this node binds {foreign}")
+            monkeypatch.setattr(nemo_gym.client.http_client, "_LOOPBACK_SOURCE_FIRST", int(IPv4Address(foreign)))
+
+        factory = _make_keepalive_socket_factory(
+            idle_seconds=_TCP_KEEPALIVE_TEST_IDLE,
+            interval_seconds=_TCP_KEEPALIVE_TEST_INTERVAL,
+            probes=_TCP_KEEPALIVE_TEST_PROBES,
+        )
+
+        def two_port_factory(addr_info) -> socket.socket:
+            sock = factory(addr_info)
+            sock.setsockopt(socket.IPPROTO_IP, _IP_LOCAL_PORT_RANGE, port_range)
+            return sock
+
+        peers: list[str] = []
+
+        async def hold(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            peers.append(writer.get_extra_info("peername")[0])
+            await reader.readuntil(b"\r\n\r\n")
+            # The body's one byte never comes, so the client keeps the connection until it closes the response.
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")
+            await writer.drain()
+            await reader.read()
+            writer.close()
+
+        server = await asyncio.start_server(hold, "127.0.0.1", 0)
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/run"
+        responses = []
+        with caplog.at_level(logging.WARNING, logger="nemo_gym.client.http_client"):
+            async with (
+                server,
+                ClientSession(connector=build_connection_pool_connector(socket_factory=two_port_factory)) as session,
+            ):
+                try:
+                    if spreading == "on":
+                        for _ in range(20):
+                            responses.append(await session.get(url))
+                    else:
+                        for _ in range(2):
+                            responses.append(await session.get(url))
+                        with raises(ClientConnectorError) as caught:
+                            await session.get(url)
+                        assert caught.value.os_error.errno == errno.EADDRNOTAVAIL
+                finally:
+                    for response in responses:
+                        response.close()
+
+        if spreading == "on":
+            assert peers == [f"127.0.0.{host}" for host in range(2, 22)]
+        else:
+            assert peers == ["127.0.0.1", "127.0.0.1"]
+        warnings = [record for record in caplog.records if record.name == "nemo_gym.client.http_client"]
+        assert len(warnings) == (1 if spreading in ("option-refused", "bind-refused") else 0)
+        # The startup report's kernel probe tests the option and the span's real first address.
+        assert connection_pool._loopback_sources_spread() is (spreading in ("on", "bind-refused"))
 
     def test_keepalive_socket_factory_skips_missing_platform_sockopts(self, monkeypatch: MonkeyPatch) -> None:
         mock_sock = MagicMock()
@@ -1044,11 +1274,13 @@ class TestHTTPClient:
         assert capacity.total == (total // workers if total else 0)
         assert capacity.per_host == (per_host // workers if per_host else 0)
 
+    @mark.parametrize("probe", ["spread", "option-missing", "option-refused", "bind-refused"])
     def test_connection_pool_capacity_reports_effective_limits_and_warns(
         self,
         caplog: LogCaptureFixture,
         capsys: CaptureFixture[str],
         monkeypatch: MonkeyPatch,
+        probe: str,
     ) -> None:
         cfg = GlobalAIOHTTPAsyncClientConfig(
             global_aiohttp_connector_limit=10,
@@ -1058,17 +1290,53 @@ class TestHTTPClient:
         )
         capacity = connection_pool_capacity(cfg, workers=4)
         monkeypatch.setattr(connection_pool, "_ephemeral_port_capacity", lambda: 5)
+        # The report probes the kernel with one socket set up like the client's first loopback socket.
+        probe_sock = MagicMock()
+        probe_sock.__enter__.return_value = probe_sock
+        if probe == "option-refused":
+            probe_sock.setsockopt.side_effect = OSError(errno.ENOPROTOOPT, "Protocol not available")
+        elif probe == "bind-refused":
+            probe_sock.bind.side_effect = OSError(errno.EADDRNOTAVAIL, "Cannot assign requested address")
+        socket_ctor = MagicMock(return_value=probe_sock)
+        monkeypatch.setattr(socket, "socket", socket_ctor)
+        if probe == "option-missing":
+            monkeypatch.delattr(socket, "IP_BIND_ADDRESS_NO_PORT", raising=False)
+        else:
+            monkeypatch.setattr(socket, "IP_BIND_ADDRESS_NO_PORT", _IP_BIND_ADDRESS_NO_PORT, raising=False)
         connection_pool._REPORTED_CAPACITIES.clear()
 
         with caplog.at_level(logging.INFO, logger="nemo_gym.telemetry.connection_pool"):
             report_connection_pool_capacity(cfg, capacity, visible=True)
 
+        loopback_sources_spread = probe == "spread"
         visible_report = capsys.readouterr().out
         assert "aggregate_total=10" in visible_report
         assert "effective_total=2" in visible_report
         assert "intended per-worker concurrency 3 exceeds effective total limit 2" in caplog.text
         assert "intended per-host concurrency 2 exceeds effective per-host limit 1" in caplog.text
-        assert "aggregate intended per-host concurrency 8" in caplog.text
+        # Spreading covers 127.0.0.0/8 only: the port budget still binds every other destination.
+        assert f"ephemeral_ports_per_destination=5 ipv4_loopback_sources_spread={loopback_sources_spread}. " in (
+            visible_report
+        )
+        loopback_note = (
+            "Connections to 127.0.0.0/8 rotate over source addresses in it, each with its own ephemeral ports; "
+            "connections to any other destination, including a non-loopback address of this node, use one source "
+            "address."
+        )
+        assert (loopback_note in visible_report) is loopback_sources_spread
+        port_budget_warning = (
+            "aggregate intended per-host concurrency 8 exceeds the approximate per-destination ephemeral-port budget 5"
+            + (" for destinations outside 127.0.0.0/8" if loopback_sources_spread else "")
+            + ". Adjust connector limits"
+        )
+        assert port_budget_warning in caplog.text
+        if probe == "option-missing":
+            socket_ctor.assert_not_called()
+        else:
+            probe_sock.setsockopt.assert_called_once_with(socket.IPPROTO_IP, _IP_BIND_ADDRESS_NO_PORT, 1)
+            if probe != "option-refused":
+                probe_sock.bind.assert_called_once_with((_loopback_source_address(0), 0))
+            probe_sock.__exit__.assert_called_once()
 
     @mark.parametrize(
         ("workers", "effective_total", "per_worker_per_host", "intended_per_host"),
