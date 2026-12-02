@@ -320,3 +320,16 @@ def build_connection_pool_connector(**kwargs: Any) -> TCPConnector:
     """Build the timed connector only while this process exports metrics."""
     connector_cls = QueueTimedTCPConnector if is_metrics_exporter_active() else TCPConnector
     return connector_cls(**kwargs)
+
+
+def connection_pool_connector_class(connector_cls: type[TCPConnector]) -> type[TCPConnector]:
+    """The class of a pool's connector that opens its connections as ``connector_cls`` does.
+
+    ``connector_cls`` is a ``TCPConnector`` subclass of the caller's. While this process exports metrics, the class
+    returned is ``QueueTimedTCPConnector`` over it, so the counts and timings cover every connection it opens;
+    otherwise it is ``connector_cls`` itself. ``build_connection_pool_connector`` makes the same choice for a plain
+    ``TCPConnector``.
+    """
+    if not is_metrics_exporter_active():
+        return connector_cls
+    return type(f"QueueTimed{connector_cls.__name__}", (QueueTimedTCPConnector, connector_cls), {})

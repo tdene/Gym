@@ -33,10 +33,12 @@ import errno
 import json
 import logging
 import multiprocessing
+import shutil
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
@@ -79,6 +81,7 @@ from nemo_gym.client.http_client import (
     get_response_json,
     raise_for_status,
 )
+from nemo_gym.client.unix_socket_connector import UnixSocketTCPConnector
 from nemo_gym.config.global_config import (
     NEMO_GYM_CONFIG_DICT_ENV_VAR_NAME,
     NEMO_GYM_CONFIG_PATH_ENV_VAR_NAME,
@@ -1536,6 +1539,112 @@ class TestHTTPClient:
         finally:
             await client.close()
             monkeypatch.setattr("nemo_gym.client.http_client._GLOBAL_AIOHTTP_CLIENT", None)
+
+    def test_unix_socket_dir_is_unset_by_default_and_read_from_the_global_config(self) -> None:
+        assert GlobalAIOHTTPAsyncClientConfig().unix_socket_dir is None
+
+        cfg = GlobalAIOHTTPAsyncClientConfig.model_validate(DictConfig({"unix_socket_dir": "/tmp/run-1"}))
+
+        assert cfg.unix_socket_dir == "/tmp/run-1"
+
+    def _fresh_global_clients(self, monkeypatch: MonkeyPatch, *, metrics: bool) -> None:
+        """No global client yet, and every global a new client sets is put back after the test."""
+        for name, value in (
+            ("_GLOBAL_AIOHTTP_CLIENT", None),
+            ("_GLOBAL_AIOHTTP_CLIENT_LOOP", None),
+            ("_GLOBAL_AIOHTTP_CLIENT_CONFIG", None),
+            ("_GLOBAL_AIOHTTP_CONTROL_CLIENT", None),
+            ("_GLOBAL_AIOHTTP_CLIENT_REQUEST_DEBUG", False),
+            ("_GLOBAL_AIOHTTP_CLIENT_QUEUE_TELEMETRY", False),
+        ):
+            monkeypatch.setattr(f"nemo_gym.client.http_client.{name}", value)
+        monkeypatch.setattr("nemo_gym.client.http_client.get_nemo_gym_fastapi_num_workers", lambda: 1)
+        monkeypatch.setattr(connection_pool, "is_metrics_exporter_active", lambda: metrics)
+        monkeypatch.setattr(nemo_gym.client.http_client, "is_span_group_enabled", lambda _group: False)
+        monkeypatch.setattr(nemo_gym.client.http_client, "is_nemo_gym_fastapi_worker", lambda: True)
+
+    @mark.parametrize("metrics", [False, True])
+    async def test_unix_socket_dir_gives_both_pools_a_connector_that_dials_socket_files(
+        self, monkeypatch: MonkeyPatch, metrics: bool
+    ) -> None:
+        self._fresh_global_clients(monkeypatch, metrics=metrics)
+        cfg = GlobalAIOHTTPAsyncClientConfig(
+            unix_socket_dir="/tmp/run-1", global_aiohttp_sock_connect_timeout_seconds=7.0
+        )
+
+        data = nemo_gym.client.http_client.set_global_aiohttp_client(cfg)
+        control = nemo_gym.client.http_client.get_global_aiohttp_control_client()
+        try:
+            for client in (data, control):
+                assert isinstance(client.connector, UnixSocketTCPConnector)
+                # The pool's counts and timings stay around it while metrics export.
+                assert isinstance(client.connector, connection_pool.QueueTimedTCPConnector) is metrics
+                assert client.connector._unix_socket_dir == "/tmp/run-1"
+                # The session's sock_connect time also bounds a connect whose request carries none.
+                assert client.connector._sock_connect_timeout == client.timeout.sock_connect == 7.0
+            # Each pool keeps its own limits.
+            assert (data.connector.limit_per_host, control.connector.limit_per_host) == (1024, 64)
+            assert nemo_gym.client.http_client._GLOBAL_AIOHTTP_CLIENT_QUEUE_TELEMETRY is metrics
+        finally:
+            await data.close()
+            await control.close()
+
+    # An empty unix_socket_dir is unset, exactly as an absent one.
+    @mark.parametrize("settings", [{}, {"unix_socket_dir": ""}, {"unix_socket_dir": None}])
+    async def test_without_unix_socket_dir_or_with_an_empty_one_both_pools_get_the_plain_connector(
+        self, monkeypatch: MonkeyPatch, settings: dict
+    ) -> None:
+        self._fresh_global_clients(monkeypatch, metrics=False)
+        cfg = GlobalAIOHTTPAsyncClientConfig.model_validate(DictConfig(settings))
+
+        data = nemo_gym.client.http_client.set_global_aiohttp_client(cfg)
+        control = nemo_gym.client.http_client.get_global_aiohttp_control_client()
+        try:
+            # Exactly the connector of a process that was never given the setting.
+            assert type(data.connector) is TCPConnector
+            assert type(control.connector) is TCPConnector
+        finally:
+            await data.close()
+            await control.close()
+
+    @mark.parametrize("control", [False, True])
+    async def test_request_reaches_a_server_of_this_node_through_its_socket_file(
+        self, monkeypatch: MonkeyPatch, control: bool
+    ) -> None:
+        self._fresh_global_clients(monkeypatch, metrics=False)
+        # Under /tmp: AF_UNIX paths are limited to about 100 bytes, and pytest's can be longer.
+        run_dir = Path(tempfile.mkdtemp(prefix="ngus-", dir="/tmp"))
+        reached: list[str] = []
+
+        def answering(name: str):
+            async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                await reader.readuntil(b"\r\n\r\n")
+                reached.append(name)
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                await writer.drain()
+                writer.close()
+
+            return handle
+
+        tcp = await asyncio.start_server(answering("tcp"), "127.0.0.1", 0)
+        port = tcp.sockets[0].getsockname()[1]
+        (run_dir / str(port)).mkdir()
+        unix = await asyncio.start_unix_server(answering("socket file"), path=str(run_dir / str(port) / "1.sock"))
+        nemo_gym.client.http_client.set_global_aiohttp_client(
+            GlobalAIOHTTPAsyncClientConfig(unix_socket_dir=str(run_dir))
+        )
+        try:
+            response = await nemo_gym.client.http_client.request(
+                "GET", f"http://127.0.0.1:{port}/work", _control=control
+            )
+            assert await response.text() == "ok"
+        finally:
+            await nemo_gym.client.http_client.close_global_aiohttp_client()
+            tcp.close()
+            unix.close()
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+        assert reached == ["socket file"]
 
     @mark.parametrize(
         "field, value",

@@ -177,6 +177,15 @@ class GlobalAIOHTTPAsyncClientConfig(BaseModel):
             "error once it is spent. 0 retries without a time limit."
         ),
     )
+    unix_socket_dir: str | None = Field(
+        default=None,
+        description=(
+            "The run's directory of Unix sockets, an absolute path. A new connection to a server of this node whose "
+            "port has a directory `<unix_socket_dir>/<port>/` is made through one of the socket files in it instead "
+            "of TCP. Gym servers listen on such files when the setting is set. Unset or empty, every connection "
+            "uses TCP."
+        ),
+    )
 
 
 def get_global_aiohttp_client(
@@ -286,6 +295,24 @@ def _make_keepalive_socket_factory(
     return factory
 
 
+def _build_connector(cfg: GlobalAIOHTTPAsyncClientConfig, **kwargs: Any):
+    """Build a pool's connector: with ``unix_socket_dir``, one that reaches the servers of this node through their
+    socket files."""
+    if not cfg.unix_socket_dir:
+        # Unset, or empty: a launcher that passes the setting through hands over an empty value when its run has
+        # no directory.
+        return build_connection_pool_connector(**kwargs)
+    # Imported here, so that a process without the setting loads none of it.
+    from nemo_gym.client.unix_socket_connector import UnixSocketTCPConnector
+    from nemo_gym.telemetry.connection_pool import connection_pool_connector_class
+
+    return connection_pool_connector_class(UnixSocketTCPConnector)(
+        unix_socket_dir=cfg.unix_socket_dir,
+        sock_connect_timeout=cfg.global_aiohttp_sock_connect_timeout_seconds,
+        **kwargs,
+    )
+
+
 def set_global_aiohttp_client(cfg: GlobalAIOHTTPAsyncClientConfig) -> ClientSession:  # pragma: no cover
     assert not is_global_aiohttp_client_setup(), (
         "There is already a global aiohttp client setup. Please refactor your code or call `global_aiohttp_client_exit` if you want to explicitly re-make the client!"
@@ -295,7 +322,8 @@ def set_global_aiohttp_client(cfg: GlobalAIOHTTPAsyncClientConfig) -> ClientSess
     capacity = connection_pool_capacity(cfg, num_workers)
     if not is_nemo_gym_fastapi_worker():
         report_connection_pool_capacity(cfg, capacity)
-    connector = build_connection_pool_connector(
+    connector = _build_connector(
+        cfg,
         limit=capacity.total,
         limit_per_host=capacity.per_host,
         keepalive_timeout=15.0,
@@ -332,7 +360,8 @@ def get_global_aiohttp_control_client() -> ClientSession:  # pragma: no cover
         get_global_aiohttp_client()
         cfg = _GLOBAL_AIOHTTP_CLIENT_CONFIG or GlobalAIOHTTPAsyncClientConfig()
         _GLOBAL_AIOHTTP_CONTROL_CLIENT = ClientSession(
-            connector=build_connection_pool_connector(
+            connector=_build_connector(
+                cfg,
                 limit=cfg.global_aiohttp_control_connector_limit,
                 limit_per_host=cfg.global_aiohttp_control_connector_limit_per_host,
                 keepalive_timeout=15.0,

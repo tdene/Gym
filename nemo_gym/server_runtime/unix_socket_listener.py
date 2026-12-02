@@ -6,7 +6,7 @@
 A run names one directory, ``unix_socket_dir``. A server that listens on TCP port P then also listens on socket
 files in ``<unix_socket_dir>/<P>/``, one ``<process id>.sock`` per worker, so that a caller on the same node can reach
 it without a TCP connection. The port is the only thing a caller has to know: it lists the port directory and connects
-to one of the files.
+to one of the files (``nemo_gym.client.unix_socket_connector``).
 
 The TCP listener is bound first and stays as it is: callers on other nodes, sandboxes and health checks use it. Both
 listeners serve the same app with the same server state, so a request is handled the same way on either. These socket

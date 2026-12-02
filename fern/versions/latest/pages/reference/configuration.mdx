@@ -254,8 +254,8 @@ on a model client stays unset by default.
 
 On a node that tracks connections, every TCP connection takes an entry in a kernel table of fixed size, a loopback
 connection included, and keeps the entry for a while after it closes. A Unix socket connection takes none. Top-level
-`unix_socket_dir` names one directory for the run, and the servers of a node then also listen on Unix socket files
-in it:
+`unix_socket_dir` names one directory for the run. The servers of a node then also listen on Unix socket files in
+it, and NeMo Gym's HTTP client reaches a server of its own node through them:
 
 ```yaml
 unix_socket_dir: /tmp/gym-run-1234
@@ -292,6 +292,44 @@ on either. The TCP port stays for callers on other nodes, for sandboxes, and for
 - **Cleanup.** NeMo Gym does not remove the port directories. Remove `unix_socket_dir` with the run. To remove a
   port directory while servers may still start, hold its lock (`flock`): a locked directory belongs to a server
   that runs.
+
+The shared HTTP client of every NeMo Gym process (see [HTTP Connection Pool](#http-connection-pool)) opens a new
+connection for `http://<host>:<port>` through a socket file instead of TCP when both of these hold:
+
+- The directory `<unix_socket_dir>/<port>/` exists. Its existence is the switch for that port: the client then
+  uses the socket files only and never falls back to TCP, and a port without a directory is dialled over TCP as
+  before.
+- The host is this node's: every address it resolves to is loopback or an address a socket can be bound to. A
+  server on another node listens on the same port; its address fails this test, and the client dials it over TCP.
+  The client keeps the answer for each host. Where the kernel setting `net.ipv4.ip_nonlocal_bind` is `1`
+  (`net.ipv6.ip_nonlocal_bind` for an IPv6 address), a socket can be bound to any address, so the client, which
+  reads the setting once, takes only loopback addresses for this node's and dials every other host over TCP. An
+  IPv4-mapped IPv6 address is taken by its IPv4 part, as the kernel takes it.
+
+The calls between the servers of one node then leave TCP: an agent's call to itself, to its model server and to its
+resources server, and an environment server's call to its agent. Everything above the connection is unchanged: the
+URL, the `Host` header, the limits per host, keep-alive, retries, and the pool metrics. A request over TLS or
+through a proxy is still connected over TCP, also when its port has a directory.
+
+- **Which file.** The kernel does not spread connections over the socket files of a port as it does over
+  `uvicorn_reuse_port` sockets, so the client does. It lists the port directory at each new connection and takes its
+  `*.sock` files in sorted order, round robin per process, starting at the process ID modulo their number. A worker
+  that started later is found at the next connection.
+- **Refused connections.** A file that refuses a connection is passed over, and its turns go round the other files
+  evenly. When every file refuses, or the directory holds none, the client raises the error a refused TCP connection
+  raises, so the same retries apply.
+- **Full accept queues.** The client connects without blocking and without a thread, and the kernel answers at
+  once. A file whose listener's accept queue is full is passed over like one that refuses. When every file left is
+  full, the client waits and goes round the directory again: after 5 to 10 ms at first, then with waits twice as
+  long each time, up to half a second. The wait as a whole is bounded like a TCP handshake, by
+  `global_aiohttp_sock_connect_timeout_seconds` or the request's own `sock_connect` time, and ends in the same
+  connection timeout. The first time a process finds every accept queue of a port full, it logs one warning that
+  names the port directory; it does not log later waits for that port.
+- **Source addresses.** The loopback source addresses and the TCP keepalive settings apply to TCP connections only.
+
+The port is all the client reads, so any program on the node that listens on a TCP port can offer socket files the
+same way: create `<unix_socket_dir>/<port>/` once the port is bound, and listen on `*.sock` files in it. A model
+server reaches an inference server on its own node through them without further configuration.
 
 ### Optional Limits on Waits
 

@@ -3,7 +3,10 @@
 
 import asyncio
 import inspect
+import shutil
+import tempfile
 from contextlib import asynccontextmanager
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
@@ -12,6 +15,7 @@ from omegaconf import DictConfig, OmegaConf
 
 import nemo_gym.client.http_client
 from nemo_gym.client.server_client import ServerClient
+from nemo_gym.client.unix_socket_connector import UnixSocketTCPConnector
 from nemo_gym.config import global_config
 from nemo_gym.config.config_types import BaseServerConfig
 from nemo_gym.telemetry import connection_pool, gym_metrics
@@ -634,6 +638,86 @@ async def test_a_refused_connection_records_a_failed_setup(collected_metrics, mo
     assert {point.attributes[gym_metrics.HTTP_CONNECTION_POOL_CONNECT_OUTCOME_ATTRIBUTE] for point in points} == {
         "failed"
     }
+
+
+class _CountingConnector(TCPConnector):
+    """A caller's connector class: it opens connections as TCPConnector does and counts them."""
+
+    opened = 0
+
+    async def _create_connection(self, req, traces, timeout):
+        type(self).opened += 1
+        return await super()._create_connection(req, traces, timeout)
+
+
+def test_a_callers_connector_class_is_the_pools_class_while_no_metrics_export(monkeypatch):
+    monkeypatch.setattr(connection_pool, "is_metrics_exporter_active", lambda: False)
+
+    assert connection_pool.connection_pool_connector_class(_CountingConnector) is _CountingConnector
+
+
+async def test_a_callers_connector_class_is_counted_and_timed_while_metrics_export(collected_metrics, monkeypatch):
+    monkeypatch.setattr(_CountingConnector, "opened", 0)
+
+    async def immediate(_request):
+        return web.json_response({"ok": True})
+
+    connector_cls = connection_pool.connection_pool_connector_class(_CountingConnector)
+    # The timed connector comes first, so its counts and timings are around the caller's class.
+    assert connector_cls.__mro__[1:3] == (connection_pool.QueueTimedTCPConnector, _CountingConnector)
+    session = ClientSession(connector=connector_cls(limit=2, limit_per_host=2))
+    monkeypatch.setattr("nemo_gym.client.http_client.get_global_aiohttp_client", lambda: session)
+    try:
+        async with _serve(immediate) as url:
+            await _get(url)
+            await _get(url)  # the pooled connection is reused
+    finally:
+        await session.close()
+
+    assert _CountingConnector.opened == 1
+    (duration,) = collected_metrics()[gym_metrics.HTTP_CONNECTION_POOL_CONNECT_DURATION_INSTRUMENT]
+    assert duration.count == 1
+    assert duration.attributes == {gym_metrics.HTTP_CONNECTION_POOL_CONNECT_OUTCOME_ATTRIBUTE: "ok", SERVER: "model"}
+    (connects,) = collected_metrics()[CONNECT_TOTAL]
+    assert connects.value == 2
+
+
+async def test_connections_through_socket_files_are_counted_timed_and_queued_like_tcp_ones(
+    collected_metrics, monkeypatch
+):
+    async def delayed(_request):
+        await asyncio.sleep(0.03)
+        return web.json_response({"ok": True})
+
+    # Under /tmp: AF_UNIX paths are limited to about 100 bytes, and pytest's can be longer.
+    run_dir = Path(tempfile.mkdtemp(prefix="ngus-", dir="/tmp"))
+    (run_dir / "8610").mkdir()
+    app = web.Application()
+    app.router.add_get("/work", delayed)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    # No TCP listener at all: the port directory alone decides where port 8610 is dialled.
+    await web.UnixSite(runner, str(run_dir / "8610" / "1.sock")).start()
+    connector_cls = connection_pool.connection_pool_connector_class(UnixSocketTCPConnector)
+    session = ClientSession(
+        connector=connector_cls(unix_socket_dir=str(run_dir), sock_connect_timeout=5.0, limit=4, limit_per_host=1)
+    )
+    monkeypatch.setattr("nemo_gym.client.http_client.get_global_aiohttp_client", lambda: session)
+    try:
+        await asyncio.gather(*(_get("http://127.0.0.1:8610/work") for _ in range(3)))
+    finally:
+        await session.close()
+        await runner.cleanup()
+        shutil.rmtree(run_dir, ignore_errors=True)
+
+    (connects,) = collected_metrics()[CONNECT_TOTAL]
+    assert connects.value == 3
+    (duration,) = collected_metrics()[gym_metrics.HTTP_CONNECTION_POOL_CONNECT_DURATION_INSTRUMENT]
+    assert duration.count == 1
+    assert duration.attributes == {gym_metrics.HTTP_CONNECTION_POOL_CONNECT_OUTCOME_ATTRIBUTE: "ok", SERVER: "model"}
+    queued = _points(collected_metrics)
+    assert _expanded_attribute(queued, CONSTRAINT) == ["per_host", "per_host"]
+    assert _expanded_attribute(queued, OUTCOME) == ["ok", "ok"]
 
 
 def test_create_connection_override_matches_aiohttp_signature():
