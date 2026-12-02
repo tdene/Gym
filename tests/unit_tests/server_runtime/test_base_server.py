@@ -19,10 +19,13 @@ import logging
 import os
 import pickle
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -47,6 +50,7 @@ import nemo_gym.server_runtime.ray_support
 import nemo_gym.server_runtime.registry_server
 import nemo_gym.server_runtime.request_handling.disconnect
 import nemo_gym.server_runtime.request_handling.errors
+import nemo_gym.server_runtime.unix_socket_listener
 from nemo_gym.client.server_client import ServerClient
 from nemo_gym.config.config_types import BaseRunServerInstanceConfig, BaseServerConfig
 from nemo_gym.config.global_config import (
@@ -1654,6 +1658,65 @@ class TestRunWebserverProxyKwargs:
 
         assert kwargs["port"] == 8000
 
+    @mark.parametrize(
+        ("config_dict", "num_workers", "reuse_port"),
+        [
+            ({}, None, False),
+            ({}, 1, False),
+            ({}, 4, False),
+            ({"uvicorn_reuse_port": True}, 4, True),
+            ({"uvicorn_reuse_port": True}, 1, False),
+        ],
+    )
+    def test_unix_socket_dir_launches_every_kind_of_server_with_socket_files(
+        self, monkeypatch: MonkeyPatch, config_dict: dict, num_workers: int | None, reuse_port: bool
+    ) -> None:
+        launched: dict = {}
+        monkeypatch.setattr(
+            nemo_gym.server_runtime.unix_socket_listener,
+            "run_with_unix_sockets",
+            lambda **kwargs: launched.update(kwargs),
+        )
+
+        def run_with_reuse_port(**kwargs: object) -> None:
+            fail("a server with unix_socket_dir was started without its socket files")
+
+        monkeypatch.setattr(nemo_gym.server_runtime.base_server, "run_with_reuse_port", run_with_reuse_port)
+
+        plain_kwargs = self._capture_uvicorn_kwargs(
+            monkeypatch, {"unix_socket_dir": "/tmp/run-1", **config_dict}, num_workers=num_workers
+        )
+
+        # The helper replaces uvicorn.run with a recorder; nothing reached it.
+        assert plain_kwargs == {}
+        assert launched.pop("unix_socket_dir") == "/tmp/run-1"
+        assert launched.pop("reuse_port") is reuse_port
+        # The rest is what uvicorn.run takes: the same address, backlog and app.
+        assert (launched["host"], launched["port"], launched["backlog"]) == ("127.0.0.1", 8000, 16384)
+        if num_workers and num_workers > 1:
+            assert launched["workers"] == num_workers
+            assert launched["app"] == "a.b.app:app"
+        else:
+            assert not isinstance(launched["app"], str)
+            assert "workers" not in launched
+
+    # An empty unix_socket_dir is unset, exactly as an absent one.
+    @mark.parametrize("config_dict", [{}, {"unix_socket_dir": ""}, {"unix_socket_dir": None}])
+    @mark.parametrize("num_workers", [None, 4])
+    def test_without_unix_socket_dir_no_server_is_launched_with_socket_files(
+        self, monkeypatch: MonkeyPatch, num_workers: int | None, config_dict: dict
+    ) -> None:
+        def run_with_unix_sockets(**kwargs: object) -> None:
+            fail("a server without unix_socket_dir was started with socket files")
+
+        monkeypatch.setattr(
+            nemo_gym.server_runtime.unix_socket_listener, "run_with_unix_sockets", run_with_unix_sockets
+        )
+
+        kwargs = self._capture_uvicorn_kwargs(monkeypatch, config_dict, num_workers=num_workers)
+
+        assert kwargs["port"] == 8000
+
     def test_proxy_headers_disabled_by_default_single_worker(self, monkeypatch: MonkeyPatch) -> None:
         kwargs = self._capture_uvicorn_kwargs(monkeypatch, {}, num_workers=1)
 
@@ -2042,6 +2105,81 @@ class TestHeadServerProxyKwargs:
     def test_listen_backlog_follows_the_global_config(self, monkeypatch: MonkeyPatch) -> None:
         assert 16384 == self._capture_uvicorn_kwargs(monkeypatch, {})["backlog"]
         assert 4096 == self._capture_uvicorn_kwargs(monkeypatch, {"uvicorn_backlog": 4096})["backlog"]
+
+    # An empty unix_socket_dir is unset, exactly as an absent one.
+    @mark.parametrize("config_dict", [{}, {"unix_socket_dir": ""}])
+    def test_without_unix_socket_dir_the_head_server_is_a_plain_uvicorn_server(
+        self, monkeypatch: MonkeyPatch, config_dict: dict
+    ) -> None:
+        def unix_socket_server(*args: object, **kwargs: object) -> None:
+            fail("the head server was given a socket file without unix_socket_dir")
+
+        monkeypatch.setattr(nemo_gym.server_runtime.unix_socket_listener, "UnixSocketServer", unix_socket_server)
+
+        self._capture_uvicorn_kwargs(monkeypatch, config_dict)
+
+        # The helper replaces uvicorn.Server with a recorder.
+        nemo_gym.server_runtime.registry_server.uvicorn.Server.assert_called_once()
+
+    def test_unix_socket_dir_builds_the_head_server_with_a_socket_file(self, monkeypatch: MonkeyPatch) -> None:
+        built: dict = {}
+
+        def unix_socket_server(config: object, *, unix_socket_dir: str) -> MagicMock:
+            built.update(config=config, unix_socket_dir=unix_socket_dir)
+            return MagicMock()
+
+        monkeypatch.setattr(nemo_gym.server_runtime.unix_socket_listener, "UnixSocketServer", unix_socket_server)
+
+        self._capture_uvicorn_kwargs(monkeypatch, {"unix_socket_dir": "/tmp/run-1"})
+
+        assert built["unix_socket_dir"] == "/tmp/run-1"
+        nemo_gym.server_runtime.registry_server.uvicorn.Server.assert_not_called()
+
+    def test_the_head_server_answers_on_its_socket_file_and_removes_it_when_it_stops(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        # Under /tmp: AF_UNIX paths are limited to about 100 bytes, and pytest's can be longer.
+        run_dir = tempfile.mkdtemp(prefix="nghd-", dir="/tmp")
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            port = free.getsockname()[1]
+        monkeypatch.setattr(
+            ServerClient,
+            "load_head_server_config",
+            MagicMock(return_value=BaseServerConfig(host="127.0.0.1", port=port)),
+        )
+        monkeypatch.setattr(
+            nemo_gym.server_runtime.registry_server,
+            "get_global_config_dict",
+            MagicMock(return_value=DictConfig({"unix_socket_dir": run_dir})),
+        )
+        path = os.path.join(run_dir, str(port), f"{os.getpid()}.sock")
+
+        uvicorn_server, thread, _ = HeadServer.run_webserver()
+        try:
+            deadline = time.monotonic() + 30
+            reply = b""
+            while not reply and time.monotonic() < deadline:
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(10)
+                    try:
+                        client.connect(path)
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        # Not bound yet, or bound and not listening yet.
+                        time.sleep(0.05)
+                        continue
+                    client.sendall(b"GET /livez HTTP/1.1\r\nHost: head\r\nConnection: close\r\n\r\n")
+                    while chunk := client.recv(4096):
+                        reply += chunk
+            assert reply.startswith(b"HTTP/1.1 200")
+            assert reply.endswith(b'{"status":"ok"}')
+        finally:
+            uvicorn_server.should_exit = True
+            thread.join(timeout=30)
+            still_there = os.path.exists(path)
+            shutil.rmtree(run_dir, ignore_errors=True)
+        assert not thread.is_alive()
+        assert not still_there
 
     def test_validation_body_shape_reports_shape_without_payload(self) -> None:
         secret_image = "data:image/png;base64," + ("A" * 10_000)

@@ -227,6 +227,14 @@ class UvicornReusePortConfig(BaseModel):
     uvicorn_reuse_port: bool = False
 
 
+class UnixSocketDirConfig(BaseModel):
+    # The run's directory of Unix sockets. With it, every server also listens on one socket file per worker in
+    # `<unix_socket_dir>/<port>/`, beside its TCP port. See nemo_gym.server_runtime.unix_socket_listener.
+    # Unset or empty, no server does: a launcher that passes the setting through hands over an empty value when
+    # its run has no directory.
+    unix_socket_dir: str | None = None
+
+
 # Every IPv4 address as it appears on a dual-stack socket.
 _ALL_V4_MAPPED = ip_network("::ffff:0:0/96")
 
@@ -879,6 +887,7 @@ repr(e): {repr(e)}"""
         uvicorn_logging_cfg = UvicornLoggingConfig.model_validate(global_config_dict)
         uvicorn_proxy_cfg = UvicornProxyHeadersConfig.model_validate(global_config_dict)
         keepalive_cfg = GlobalAIOHTTPAsyncClientConfig.model_validate(global_config_dict)
+        unix_socket_dir = UnixSocketDirConfig.model_validate(global_config_dict).unix_socket_dir
         if not uvicorn_logging_cfg.uvicorn_logging_show_200_ok and is_main_fastapi_proc:
             print(
                 "Disabling a uvicorn access logging so that the logs aren't spammed with 200 OK messages. This is to help errors pop up better and filter out noise."
@@ -942,7 +951,16 @@ repr(e): {repr(e)}"""
         if is_main_fastapi_proc:
             startup.announce_serve()
             try:
-                if uvicorn_kwargs.get("workers") and reuse_port:
+                if unix_socket_dir:
+                    # Imported here, so that a server without the setting loads none of it.
+                    from nemo_gym.server_runtime.unix_socket_listener import run_with_unix_sockets
+
+                    run_with_unix_sockets(
+                        unix_socket_dir=unix_socket_dir,
+                        reuse_port=bool(uvicorn_kwargs.get("workers") and reuse_port),
+                        **uvicorn_kwargs,
+                    )
+                elif uvicorn_kwargs.get("workers") and reuse_port:
                     run_with_reuse_port(**uvicorn_kwargs)
                 else:
                     uvicorn.run(**uvicorn_kwargs)

@@ -1228,6 +1228,7 @@ async def test_runner_accepts_explicit_failures_independently_of_exception_polic
         "uvicorn_reuse_port",
         "switchyard_api_key",
         "switchyard_base_url",
+        "unix_socket_dir",
     ],
 )
 def test_known_operational_settings_do_not_change_resume_identity(saved_manifest, field):
@@ -1244,6 +1245,16 @@ def test_known_operational_settings_do_not_change_resume_identity(saved_manifest
     settings["task_parameters"][field] = "after"
     changed = RunManifest.create(source, rows, config, servers).config_digest != before
     assert changed is not field.endswith("api_key")
+
+
+def test_the_unix_socket_directory_as_a_top_level_setting_does_not_change_resume_identity(saved_manifest):
+    source, rows, _, config, servers, saved, _ = saved_manifest
+    # Where the servers of a node meet says nothing about what a run measures: a resumed run may name another
+    # directory, or none.
+    servers["unix_socket_dir"] = "/tmp/run-a"
+    assert RunManifest.create(source, rows, config, servers).config_digest == saved.config_digest
+    servers["unix_socket_dir"] = "/tmp/run-b"
+    assert RunManifest.create(source, rows, config, servers).config_digest == saved.config_digest
 
 
 @pytest.mark.parametrize(

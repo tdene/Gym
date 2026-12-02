@@ -35,7 +35,12 @@ from nemo_gym.config.global_config import (
     get_global_config_dict,
 )
 from nemo_gym.config.secret_utils import mask_credentials
-from nemo_gym.server_runtime.base_server import BaseServer, UvicornBacklogConfig, UvicornProxyHeadersConfig
+from nemo_gym.server_runtime.base_server import (
+    BaseServer,
+    UnixSocketDirConfig,
+    UvicornBacklogConfig,
+    UvicornProxyHeadersConfig,
+)
 from nemo_gym.telemetry.observer import observe_app_event_loop
 
 
@@ -103,7 +108,14 @@ class HeadServer(BaseServer):
             forwarded_allow_ips=uvicorn_proxy_cfg.uvicorn_forwarded_allow_ips or [],
             backlog=UvicornBacklogConfig.model_validate(global_config_dict).uvicorn_backlog,
         )
-        uvicorn_server = uvicorn.Server(config=config)
+        unix_socket_dir = UnixSocketDirConfig.model_validate(global_config_dict).unix_socket_dir
+        if not unix_socket_dir:
+            uvicorn_server = uvicorn.Server(config=config)
+        else:
+            # Imported here, so that a run without the setting loads none of it.
+            from nemo_gym.server_runtime.unix_socket_listener import UnixSocketServer
+
+            uvicorn_server = UnixSocketServer(config=config, unix_socket_dir=unix_socket_dir)
 
         thread = Thread(target=uvicorn_server.run, daemon=True)
         thread.start()

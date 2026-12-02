@@ -100,6 +100,12 @@ Other features use some of these words in their own senses and keep them:
 - **Terminal:** the checkpoint stack's terminal step.
 - **Expire:** `SandboxSession.expire()` ends a harness as if its time limit had passed.
 
+### Servers
+
+| Term | Definition | Not |
+| --- | --- | --- |
+| **Unix socket directory** | The one directory a run names with `unix_socket_dir`. Every server NeMo Gym starts then also listens, beside its TCP port, on one **socket file** per worker in its **port directory** `<unix_socket_dir>/<port>/`. See [Unix Sockets Between Servers on One Node](/main/reference/configuration#unix-sockets-between-servers-on-one-node). | socket directory and private socket, which are session routing's own: the directory of a multi-worker server's owner files, and the socket in it on which a worker takes the requests another worker forwards |
+
 ### Agent & model
 
 | Term | Definition |

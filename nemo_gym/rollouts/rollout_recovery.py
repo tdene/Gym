@@ -700,6 +700,7 @@ _SERVER_RUNTIME_OPTIONS = frozenset(
         "port_range_low",
         "port_range_high",
         "model_call_capture_dir",
+        "unix_socket_dir",
     }
 )
 _SERVER_KINDS = ("responses_api_agents", "responses_api_models", "resources_servers", "environment_servers")

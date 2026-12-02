@@ -250,6 +250,49 @@ A call that sets its own limit uses that limit and not the budget. Set the budge
 without a time limit, as before. Model connection retries are separate: `connection_retry_timeout_s`
 on a model client stays unset by default.
 
+### Unix Sockets Between Servers on One Node
+
+On a node that tracks connections, every TCP connection takes an entry in a kernel table of fixed size, a loopback
+connection included, and keeps the entry for a while after it closes. A Unix socket connection takes none. Top-level
+`unix_socket_dir` names one directory for the run, and the servers of a node then also listen on Unix socket files
+in it:
+
+```yaml
+unix_socket_dir: /tmp/gym-run-1234
+```
+
+The setting is off by default, and without it no server and no client behaves differently. An empty value is the
+same as none.
+
+With it, every server NeMo Gym starts (the head server and every agent, model, environment, and resources server)
+listens on its TCP port as before and also on one socket file per worker,
+`<unix_socket_dir>/<port>/<process id>.sock`. Both listeners serve the same app, so a request is handled the same way
+on either. The TCP port stays for callers on other nodes, for sandboxes, and for health checks.
+
+- **The directory.** Create `unix_socket_dir` before the servers start, as the user that runs them, with mode
+  `0700`. A server never creates or changes it: it refuses to start, and names the directory, when it is missing, is
+  not an absolute path, belongs to another user, or has other permissions than `0700`. A set-group-ID bit that the
+  directory takes from its parent is not counted. Use a directory on the node's own disk; on a multi-node run, use
+  the same path on every node. On shared storage, workers of two nodes that have the same process ID would take each
+  other's file.
+- **What a server creates.** Only its port directory `<unix_socket_dir>/<port>/`, with mode `0700`, and its socket
+  files, with mode `0600`. A port directory that is already there is given mode `0700`, and a server refuses one
+  that belongs to another user. Each file queues up to `uvicorn_backlog` connections.
+- **Path length.** A Unix socket path holds 107 bytes on Linux. A server refuses to start, and names the path, when
+  `<unix_socket_dir>/<port>/<process id>.sock` with a seven-digit process ID would be longer. A `unix_socket_dir` of
+  up to 64 bytes always fits.
+- **One server per port.** The process that starts a server's workers holds an exclusive lock on the port directory
+  until the server ends. A second server started for the same port on the node, for example on another address,
+  refuses to start and names the directory. So does a server whose port directory was removed or replaced while it
+  took the lock. The kernel releases the lock of a process that died.
+- **Stale files.** A worker removes its file when it shuts down; a killed worker leaves it, and the file then refuses
+  connections. The next start of the server on that port removes the files that refuse a connection. It fails, and
+  names the file, when one accepts a connection: workers of an earlier server still serve that port, and one
+  directory holds one server per port. A worker that Uvicorn starts again binds a file of its own and removes nothing.
+- **Cleanup.** NeMo Gym does not remove the port directories. Remove `unix_socket_dir` with the run. To remove a
+  port directory while servers may still start, hold its lock (`flock`): a locked directory belongs to a server
+  that runs.
+
 ### Optional Limits on Waits
 
 These settings add bounds without changing existing defaults. When unset, they keep the corresponding client's or
@@ -281,8 +324,9 @@ opens. Each is a positive whole number, and a bad value is an error:
 
 `uvicorn_backlog` sets how many new connections the kernel queues for each Gym server before the server accepts them
 (for each worker, on a server that uses `uvicorn_reuse_port`).
-It applies to the head server, every agent, model, environment, and resources server, and the private sockets that
-the workers of a multi-worker server use to forward requests to each other. The default is 16384:
+It applies to the head server, every agent, model, environment, and resources server, the private sockets that
+the workers of a multi-worker server use to forward requests to each other, and the socket files of
+`unix_socket_dir`. The default is 16384:
 
 ```yaml
 uvicorn_backlog: 16384
