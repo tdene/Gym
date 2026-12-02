@@ -20,6 +20,7 @@ from nemo_gym.models.token_capture import (
     UNCOMMITTED_CALL_REASON,
     FileLineageStore,
     VLLMCaptureAdapter,
+    capture_engine_refusal,
     current_capture_context,
     resolve_terminal,
 )
@@ -336,7 +337,7 @@ async def test_external_capture_routes(make_harness, dialect, stream, evaluation
     [(dialect, "overflow", prior) for dialect in DIALECTS for prior in (False, True)]
     + [(dialect, "reasoning_guard", True) for dialect in ("responses",)],
 )
-async def test_synthetic_completion_leaves_call_uncommitted(
+async def test_synthetic_completion_is_not_committed(
     make_harness, monkeypatch, backend, stream, dialect, trigger, prior_call
 ):
     h = make_harness(dialect, reasoning=True, backend=backend, sequential_reasoning_allowed=False)
@@ -380,7 +381,11 @@ async def test_synthetic_completion_leaves_call_uncommitted(
     manifest = RolloutManifest.model_validate(await h.ledger.manifest("r1"))
     assert len(manifest.records) == int(prior_call)
     assert len(h.worker.records) == int(prior_call)
-    assert [failure.reason for failure in manifest.failures] == [UNCOMMITTED_CALL_REASON]
+    # The engine refused the overflowing call, which is a definite outcome. The reasoning guard's completion is this
+    # server's own: no engine refused that call, so it stays the uncommitted one.
+    assert [failure.reason for failure in manifest.failures] == [
+        ENGINE_REFUSED_CALL_REASON if trigger == "overflow" else UNCOMMITTED_CALL_REASON
+    ]
     selection = select_terminal_call(manifest.records)
     if prior_call:
         record = manifest.records[0]
@@ -411,7 +416,7 @@ async def test_synthetic_completion_leaves_call_uncommitted(
 @pytest.mark.parametrize("stream", [False, True])
 async def test_worker_completion_without_coordinates_still_fails_closed(make_harness, monkeypatch, backend, stream):
     # A real worker completion that is missing its acknowledgement must still poison the call.
-    # It must not be treated like a synthetic completion, which is left uncommitted.
+    # It must not be treated like the reasoning guard's synthetic completion, which is left uncommitted.
     h = make_harness("responses", backend=backend)
     original = h.worker.create_chat_completion
 
@@ -455,6 +460,57 @@ async def test_a_propagated_refusal_under_worker_custody_is_a_definite_ledger_fa
     manifest = RolloutManifest.model_validate(await h.ledger.manifest("r1"))
     assert manifest.records == []
     assert [failure.reason for failure in manifest.failures] == [ENGINE_REFUSED_CALL_REASON]
+
+
+@pytest.mark.parametrize("evaluation", [False, True])
+@pytest.mark.parametrize(
+    "body,code",
+    [
+        (b'{"error":{"message":"maximum context length","code":400}}', "context_length_exceeded"),
+        (b'{"error":{"message":"max_tokens must be at least 1, got 0.","code":400}}', None),
+    ],
+    ids=["window", "output_tokens"],
+)
+@pytest.mark.parametrize("recorded", [True, False])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("backend", ["vllm_worker", "megatron_worker"])
+async def test_a_refusal_the_server_answers_itself_under_worker_custody_is_a_definite_ledger_failure(
+    make_harness, monkeypatch, backend, stream, recorded, body, code, evaluation
+):
+    # With ``propagate_context_overflow_errors`` off the server answers the engine's length refusal itself, with an
+    # empty completion that ended for length. The engine still refused the call before the worker staged anything,
+    # so the server records the refusal, once, with the code the caller would have received, and the ledger names
+    # that definite outcome and not the uncommitted call of a lost response. A refusal that names only the
+    # output-token parameter carries no code and gets the same row. ``recorded=False`` takes the record's effect
+    # away and shows what the custody sweep writes then, and that the caller's reply is the same either way.
+    h = make_harness("responses", evaluation, backend=backend)
+    error = ClientResponseError(MagicMock(real_url="http://worker/v1/chat/completions"), (), status=400)
+    error.response_content = body
+    monkeypatch.setattr(h.worker, "create_chat_completion", AsyncMock(side_effect=error))
+    recorder = AsyncMock(wraps=capture_engine_refusal) if recorded else AsyncMock()
+    monkeypatch.setattr("responses_api_models.vllm_model.app.capture_engine_refusal", recorder)
+
+    messages = await _request(h.app, _path("responses"), _body("responses", stream))
+
+    assert messages[0]["status"] == 200
+    raw = b"".join(message.get("body", b"") for message in messages)
+    served = _reconstruct_streamed_response(raw, "responses") if stream else json.loads(raw)
+    assert served["status"] == "incomplete"
+    text = [
+        part.get("text", "")
+        for item in served["output"]
+        if item.get("type") == "message"
+        for part in item.get("content", [])
+    ]
+    assert "".join(text) == ""
+    assert not any(item.get("type") == "function_call" for item in served["output"])
+    recorder.assert_awaited_once_with(code)
+    manifest = RolloutManifest.model_validate(await h.ledger.manifest("r1"))
+    assert manifest.records == []
+    assert not h.worker.records
+    assert [failure.reason for failure in manifest.failures] == [
+        ENGINE_REFUSED_CALL_REASON if recorded else UNCOMMITTED_CALL_REASON
+    ]
 
 
 @pytest.mark.parametrize("override", ["extra_body", "sampling_overrides"])

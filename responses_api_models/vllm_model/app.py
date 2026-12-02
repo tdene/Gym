@@ -1096,6 +1096,24 @@ class VLLMModel(SimpleResponsesAPIModel):
             return True
         return False
 
+    async def _record_answered_refusal(self, error: ClientResponseError) -> None:
+        """Record the length refusal of a worker-custody call that this server answers with an empty completion.
+
+        The engine refused the call before it generated anything, so the worker staged nothing and the outcome is
+        definite. Without this the custody sweep names the call as one that finished without the worker's commit, the
+        reason of a response that was lost. What the caller receives does not change: the empty completion that ended
+        for length. A call whose tokens this server captures itself is left alone.
+
+        The refusal's code is handed on as on the propagated path; the worker-custody row does not store it today
+        (NVIDIA-NeMo/Gym#4647). Only the chat route calls this: the Completions API route cannot run under worker
+        custody.
+        """
+        context = current_capture_context()
+        if context is None or not context.external_staging:
+            return
+        message = error.response_content.decode(errors="replace")
+        await capture_engine_refusal(CONTEXT_LENGTH_EXCEEDED_ERROR_CODE if _names_context_window(message) else None)
+
     async def _refit_output_budget(
         self,
         execution: Dict[str, Any],
@@ -2163,6 +2181,7 @@ class VLLMModel(SimpleResponsesAPIModel):
                 execution["error_category"] = category
                 if await self._propagate_context_refusal(e):
                     raise
+                await self._record_answered_refusal(e)
                 res = self._create_empty_chat_completion()
                 # The backend rejected this request before model execution. Preserve
                 # known zero usage instead of making multi-call totals unknown.

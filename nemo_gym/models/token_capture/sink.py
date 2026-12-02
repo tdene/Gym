@@ -570,8 +570,9 @@ async def register_call_intent() -> None:
 async def capture_engine_refusal(code: str | None) -> None:
     """Record that the engine refused the in-flight call before it generated anything.
 
-    ``code`` is the error code the client received: ``context_length_exceeded`` for a prompt
-    that does not fit the context window, ``None`` when the envelope carried no code.
+    ``code`` is the error code the client received, or would have received had the server
+    propagated the refusal: ``context_length_exceeded`` for a prompt that does not fit the context
+    window, ``None`` when the envelope carried no code.
 
     On the local capture path the sink's optional ``record_engine_refusal`` extension stores a
     ``EngineRefusalRecord`` and resolves the intent ``register_call_intent`` wrote, so the rollout

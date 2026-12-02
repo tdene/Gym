@@ -144,7 +144,9 @@ class ExternalCaptureHandler(Protocol):
         failing closed with ``worker_response_missing_commit_coordinates``.
         Completions the model server synthesizes itself (the sequential
         reasoning guard, or a backend context-limit error converted into an
-        empty completion) never pass through here, so they stay uncommitted.
+        empty completion) never pass through here, so they stay uncommitted
+        (a refused call gets the engine-refusal failure row from the model
+        server).
         """
         ...
 
@@ -277,8 +279,10 @@ class _BaseExternalCaptureHandler(ABC):
             # No worker completion reached ``prepare_response``: the model
             # server built this response itself. The reasoning guard never
             # calls the worker, and on context overflow the worker returns an
-            # HTTP 400 instead of a completion. Leave the call uncommitted for
-            # the middleware to record. A completion the worker did return
+            # HTTP 400 instead of a completion. Neither is committed here: the
+            # model server records the refused call as an engine refusal, and
+            # the middleware records the guard's call as uncommitted. A
+            # completion the worker did return
             # without ``ng_commit_coords`` sets the flag and still fails
             # closed below with ``worker_response_missing_commit_coordinates``.
             return
