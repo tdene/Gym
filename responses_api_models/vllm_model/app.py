@@ -61,6 +61,7 @@ from nemo_gym.models import (
     BaseResponsesAPIModelConfig,
     Body,
     ChatCompletionsConverter,
+    EngineStoppedRecorder,
     ExternalCaptureHandler,
     SimpleResponsesAPIModel,
     ToolParameterType,
@@ -1009,6 +1010,23 @@ class VLLMModelConfig(BaseResponsesAPIModelConfig):
     # When None, falls back to ``model``.
     tokenizer: Optional[str] = None
 
+    # Engine-stopped seconds: record how long a rollout's engine calls stood open while the engine was not
+    # serving, as the engine reports it (``usage.parked_seconds`` of a chat completion), for each rollout an agent
+    # server asks it for: PUT /engine_stopped_seconds/{rollout_id} starts the rollout's record, GET reads it and
+    # DELETE drops it. An agent server leaves those seconds out of an activation's time limit (its
+    # ``engine_stopped_allowance_seconds``). Off by default.
+    engine_stopped_seconds: bool = False
+    # Where the server's workers share the records: a directory on the node's own disk, since every recorded
+    # engine call appends two short lines there. Required with num_workers > 1; one worker without it keeps the
+    # records in memory.
+    engine_stopped_ledger_dir: str | None = None
+    # The engine's state route, on the host of ``base_url``, answering
+    # {"stopped": bool, "stopped_seconds_total": number}. With it a call still open is credited what it has stood
+    # stopped so far; without it (or from an engine that answers 404 there) only once it has returned.
+    engine_stopped_state_path: str | None = None
+    # How old a reading of that state may be for a call that opens or returns; an older one is read again first.
+    engine_stopped_state_max_age_seconds: float = Field(default=1.0, gt=0)
+
     def model_post_init(self, context):
         if isinstance(self.base_url, str):
             self.base_url = [self.base_url]
@@ -1046,6 +1064,7 @@ class VLLMModel(SimpleResponsesAPIModel):
         "ng_capture",
     )
     _external_capture_handler: ExternalCaptureHandler | None = PrivateAttr(default=None)
+    _engine_stopped: EngineStoppedRecorder | None = PrivateAttr(default=None)
     _warned_request_chat_template_kwargs_dropped: bool = PrivateAttr(default=False)
     _tar_audio_reader: TarAudioReader = PrivateAttr(default_factory=TarAudioReader)
     _generation_cut_control_urls: Dict[str, str] = PrivateAttr(default_factory=dict)
@@ -1212,6 +1231,10 @@ class VLLMModel(SimpleResponsesAPIModel):
 
     def setup_webserver(self) -> FastAPI:
         app = super().setup_webserver()
+        if self._engine_stopped is not None:
+            app.put("/engine_stopped_seconds/{rollout_id}")(self.start_engine_stopped_seconds)
+            app.get("/engine_stopped_seconds/{rollout_id}")(self.engine_stopped_seconds)
+            app.delete("/engine_stopped_seconds/{rollout_id}")(self.forget_engine_stopped_seconds)
         config = token_capture_config(self.server_client.global_config_dict)
         if config.token_id_capture.parent_resolution == "source_history":
             app.post("/context/measure")(
@@ -1400,6 +1423,17 @@ class VLLMModel(SimpleResponsesAPIModel):
         self._chat_template_tokenizer = None
         if self.config.use_completions_api and self.config.render_chat_template:
             self._chat_template_tokenizer = self._load_chat_template_tokenizer()
+
+        self._engine_stopped = (
+            EngineStoppedRecorder(
+                directory=self.config.engine_stopped_ledger_dir,
+                state_path=self.config.engine_stopped_state_path,
+                state_max_age_s=self.config.engine_stopped_state_max_age_seconds,
+                num_workers=self.config.num_workers or 1,
+            )
+            if self.config.engine_stopped_seconds
+            else None
+        )
 
     def _load_chat_template_tokenizer(self):
         """Load an HF AutoTokenizer for client-side chat-template rendering.
@@ -3137,8 +3171,30 @@ class VLLMModel(SimpleResponsesAPIModel):
         """Await one engine call and record how the endpoint answered.
 
         A 5xx or a connection error counts against the endpoint. Any other answer, a 4xx
-        included, shows the engine alive and resets its count.
+        included, shows the engine alive and resets its count. With ``engine_stopped_seconds`` the call of a
+        rollout that has a record is recorded while it is open, and its stopped seconds when it returns.
         """
+        rollout_id = current_rollout_id() if self._engine_stopped is not None else None
+        if rollout_id is None:
+            return await self._await_endpoint(client, call)
+        try:
+            call_id = await self._engine_stopped.call_opened(rollout_id, base_url=client.base_url)
+        except BaseException:
+            # Cancelled before the engine call was awaited: close it, so it is not left as a coroutine never run.
+            close = getattr(call, "close", None)
+            if close is not None:
+                close()
+            raise
+        if call_id is None:
+            return await self._await_endpoint(client, call)
+        reply = None
+        try:
+            reply = await self._await_endpoint(client, call)
+            return reply
+        finally:
+            await self._engine_stopped.call_returned(rollout_id, call_id, base_url=client.base_url, reply=reply)
+
+    async def _await_endpoint(self, client: NeMoGymAsyncOpenAI, call: Awaitable[dict[str, Any]]) -> dict[str, Any]:
         try:
             result = await call
         except ClientResponseError as error:
@@ -3152,6 +3208,39 @@ class VLLMModel(SimpleResponsesAPIModel):
             raise
         self._note_endpoint_success(client)
         return result
+
+    def _check_engine_stopped_rollout_id(self, rollout_id: str) -> None:
+        try:
+            self._engine_stopped.check_rollout_id(rollout_id)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+    async def start_engine_stopped_seconds(self, rollout_id: str) -> dict[str, Any]:
+        """Start a rollout's engine-stopped record, empty: its engine calls are recorded from here on.
+
+        ``rollout_id`` is the rollout attempt's capture key, as the rollout prefix of its model calls carries it.
+        An agent server starts the record before an activation.
+        """
+        self._check_engine_stopped_rollout_id(rollout_id)
+        self._engine_stopped.start(rollout_id)
+        return {}
+
+    async def engine_stopped_seconds(self, rollout_id: str) -> dict[str, Any]:
+        """The engine-stopped seconds of a rollout's engine calls since its record was started.
+
+        The answer is ``EngineStoppedReading`` as a JSON object, or 404 for a rollout without a record.
+        """
+        self._check_engine_stopped_rollout_id(rollout_id)
+        reading = await self._engine_stopped.reading(rollout_id)
+        if reading is None:
+            raise HTTPException(status_code=404, detail=f"Rollout {rollout_id} has no engine-stopped record")
+        return reading.as_dict()
+
+    async def forget_engine_stopped_seconds(self, rollout_id: str) -> dict[str, Any]:
+        """Drop a rollout's engine-stopped record: an agent server does so after an activation."""
+        self._check_engine_stopped_rollout_id(rollout_id)
+        self._engine_stopped.forget(rollout_id)
+        return {}
 
     def _note_endpoint_failure(self, client: NeMoGymAsyncOpenAI) -> None:
         if not self.config.route_around_failing_endpoints:

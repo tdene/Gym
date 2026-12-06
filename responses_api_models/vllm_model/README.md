@@ -166,3 +166,14 @@ and 503 responses do not extend the configured HTTP attempt count.
 These settings also apply after endpoint-file rebinding.
 `request_timeout_seconds` bounds each HTTP attempt; it is not an overall
 agent retry budget. Agent-level retries remain separately configured.
+
+## Engine-stopped seconds
+
+With `engine_stopped_seconds: true` the server records how long a rollout's engine calls stood open while
+the engine was not serving (a training framework stops it for its own step), as the engine reports it in
+`usage.parked_seconds` and on the state route named by `engine_stopped_state_path`. It does so for each
+rollout an agent asks it to: `PUT /engine_stopped_seconds/{rollout_id}` starts the rollout's record, `GET`
+reads it and `DELETE` drops it. An agent with `engine_stopped_allowance_seconds` leaves those seconds out of
+its time limit. With `num_workers` above 1, set `engine_stopped_ledger_dir` to a directory on the node's own
+disk. See
+[Record engine-stopped seconds](https://docs.nvidia.com/nemo/gym/main/model-server/vllm#record-engine-stopped-seconds).

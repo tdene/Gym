@@ -318,6 +318,48 @@ Keep `include_response_created: true` for clients that require an opening `respo
 
 Minimal keepalive events are unaffected.
 
+### Record engine-stopped seconds
+
+A training framework that shares its GPUs between training and inference stops the inference engine while it trains. A model call that is open then stays open and is answered after the engine starts again, so the seconds of the stop pass on the rollout's time limit although nothing worked on it. **Engine-stopped seconds** are those seconds: how long a rollout's model calls stood open while their engine was not serving.
+
+VLLMModel records them, as the engine reports them, for each rollout an agent asks it to, and the agent then leaves them out of its time limit (see `engine_stopped_allowance_seconds` of the [OpenCode agent](https://github.com/NVIDIA-NeMo/Gym/tree/main/responses_api_agents/opencode_agent)):
+
+```yaml
+engine_stopped_seconds: true
+engine_stopped_state_path: /v1/parked_clock
+engine_stopped_ledger_dir: /tmp/gym_engine_stopped   # required with num_workers > 1
+```
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `engine_stopped_seconds` | `false` | Serve the three routes below and record the engine calls of each rollout that has a record. |
+| `engine_stopped_state_path` | `null` | The engine's state route, on the host of `base_url`. With it, a call that is still open is credited what it has stood stopped so far. |
+| `engine_stopped_state_max_age_seconds` | `1.0` | How old a reading of that state may be for a call that opens or returns. An older one is read again first, and calls that need it at the same moment share one read, so each worker reads an engine about once in this time for its calls. |
+| `engine_stopped_ledger_dir` | `null` | A directory on the node's own disk in which the server's workers share the records, one small file a rollout. Required with `num_workers` above 1; a single worker without it keeps the records in memory. |
+
+The engine reports the seconds in two ways:
+
+- With each chat completion, as `usage.parked_seconds`: the seconds this call stood open while the engine was stopped. A reply without the field counts as zero. A value that is not a finite, nonnegative number counts as zero and is logged.
+- On the state route, as `{"stopped": <bool>, "stopped_seconds_total": <number>}`: whether the engine is stopped now, and its stopped seconds in all so far, including a stop in progress. The total never falls. An engine without the route answers 404, and the server then uses the replies alone. The route must answer while the engine is stopped. The server reads it over its reserved control connections, so the open calls that hold the data connections to the engine through a stop do not keep the read from being made.
+
+A rollout has a record from the moment an agent starts it until the agent drops it, and only the calls a rollout makes in that time are recorded. The rollout is named by its attempt's capture key, which the rollout prefix of its model calls carries.
+
+| Route | Answer |
+| --- | --- |
+| `PUT /engine_stopped_seconds/{rollout_id}` | Starts the rollout's record, empty. An agent does so before an activation, so that an earlier activation, or an earlier run that used the same rollout ID, is not counted. |
+| `GET /engine_stopped_seconds/{rollout_id}` | `{"seconds": <number>, "open_calls": <int>, "uncounted_open_call_age_s": <number or null>}`: the rollout's engine-stopped seconds since its record was started, how many of its calls are open, and how long ago the first uncounted one opened. 404 for a rollout without a record. |
+| `DELETE /engine_stopped_seconds/{rollout_id}` | Drops the rollout's record. An agent does so after an activation. |
+
+With the state route, a call has a place on the engine's total: from the total when it opened to the total when it returned, or to the total now while it is open. Two calls of one rollout that are open through the same stop cover the same stretch, which counts once. A call that failed has no reply to report its seconds, so the server reads the state when it returns; a call that was sent again after a failed attempt is placed by the state as well, since its reply reports the last attempt only. The total at a call's opening is a reading up to `engine_stopped_state_max_age_seconds` old, and a call is given that much room, so a rollout is credited at most that much too many seconds for a stop.
+
+Without the state route, the seconds of a rollout's calls add up as its replies report them: calls that are open at the same time each count their own seconds, a failed call counts zero, and a call that is still open is **uncounted** until it returns.
+
+What the record does not cover:
+
+- An engine that starts again at the same address begins a new total. A call that was open across the restart is credited only as far as the old total was read.
+- A call whose worker process died while it was open is dropped from the record, since nothing says how long it stood stopped.
+- The routes are not authenticated, and a sandbox that reaches the Model server for its model calls reaches them too. Starting or dropping a record only takes seconds away from the rollout it names. A model call made from inside a sandbox under the rollout's prefix is recorded like the harness's own.
+
 ## Use VLLMModel with multiple replicas of a model endpoint
 
 The vLLM model server supports multiple endpoints for horizontal scaling:

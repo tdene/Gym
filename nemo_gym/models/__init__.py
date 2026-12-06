@@ -44,6 +44,7 @@ if TYPE_CHECKING:
         split_responses_input_output_items,
     )
     from nemo_gym.models.chat_streaming import synthesize_chat_completion_sse
+    from nemo_gym.models.engine_stopped import EngineStoppedRecorder
     from nemo_gym.models.model_call_capture import (
         CaptureStore,
         ModelCallCaptureConfig,
@@ -82,6 +83,7 @@ _PUBLIC_API = {
     "ChatCompletionsConverter": "chat_completions_converter",
     "DYNAMO_GYM_EXTRAS_ANNOTATION_PREFIX": "token_capture.external_capture",
     "DYNAMO_SESSION_ID_HEADER": "token_capture.external_capture",
+    "EngineStoppedRecorder": "engine_stopped",
     "ExternalCaptureHandler": "token_capture.external_capture",
     "HARNESS_NOTES": "token_capture.harness_notes",
     "HarnessNote": "token_capture.harness_notes.base",

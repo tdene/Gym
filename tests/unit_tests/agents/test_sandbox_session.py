@@ -4,6 +4,8 @@
 import asyncio
 import contextlib
 import json
+import logging
+import re
 import shutil
 import subprocess
 import sys
@@ -12,8 +14,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from nemo_gym.agents.utils import supervisor_client
+from nemo_gym.agents.utils import sandbox_session, supervisor_client
 from nemo_gym.agents.utils.sandbox_session import (
+    EngineStoppedAllowance,
+    EngineStoppedSeconds,
     ExpiryUnsupportedError,
     SandboxCommand,
     SandboxSession,
@@ -1305,3 +1309,387 @@ async def test_borrowed_close_survives_a_task_that_moved_its_workdir(tmp_path, f
         activation.cancel()
         await asyncio.gather(activation, return_exceptions=True)
         await sandbox.stop()
+
+
+# An activation's time limit in the engine-stopped tests, and the wait between two readings past it. The tests
+# assert when a harness must not have ended yet and how many readings it took; the only upper bound on time is
+# each run's own, so a slow runner does not fail them.
+LIMIT = 0.2
+RECHECK = 0.02
+
+
+class _RunningHarness:
+    """A harness that runs until its expire marker is written, with the times of its launch and of the marker."""
+
+    def __init__(self, session, receipt_reader):
+        self.session = session
+        self.started_at = monotonic()
+        self.launch_command = None
+        self.provider_timeout = None
+        self.ended_after = None
+        self.limit_task = None
+        self._finish = asyncio.Event()
+        self._receipt_reader = receipt_reader
+        session.sandbox.exec.side_effect = self._exec
+        session.sandbox.upload.side_effect = self._upload
+
+    async def _exec(self, command, **kwargs):
+        if "--expire-file" in command:
+            self.launch_command, self.provider_timeout = command, kwargs["timeout_s"]
+            self.limit_task = self.session._limit_task
+            await self._finish.wait()
+        return OK
+
+    async def _upload(self, source, target):
+        if target == EXPIRE_MARKER and self.ended_after is None:
+            # Counted from before the activation was asked for, so a limit that fell early would show as one.
+            self.ended_after = monotonic() - self.started_at
+            self._receipt_reader.return_value = json.dumps({**RECEIPT, "return_code": -15, "timed_out": True})
+            self._finish.set()
+
+    async def run(self, read, *, allowance=5.0, limit=LIMIT):
+        self.started_at = monotonic()
+        return await asyncio.wait_for(
+            self.session.execute(
+                stage_activation=AsyncMock(return_value=SandboxCommand(argv=["worker"])),
+                collect=AsyncMock(return_value="transcript"),
+                timeout=limit,
+                close_timeout=1,
+                engine_stopped=EngineStoppedAllowance(allowance_s=allowance, read=read),
+            ),
+            30,
+        )
+
+
+@pytest.fixture
+def harness(session, receipt_reader, monkeypatch):
+    monkeypatch.setattr(sandbox_session, "_ENGINE_STOPPED_RECHECK_S", RECHECK)
+    monkeypatch.setattr(sandbox_session, "_ENGINE_STOPPED_RECHECK_MAX_S", RECHECK)
+    return _RunningHarness(session, receipt_reader)
+
+
+def _launch_timeout(command: str) -> float:
+    return float(re.search(r"--timeout (\S+) ", command).group(1))
+
+
+async def test_without_an_engine_stopped_allowance_the_launch_is_unchanged(session, receipt_reader):
+    commands = []
+
+    async def exec_(command, **kwargs):
+        commands.append((command, kwargs.get("timeout_s")))
+        return OK
+
+    session.sandbox.exec.side_effect = exec_
+    assert await execute(session) == "transcript"
+    command, provider_timeout = next(entry for entry in commands if "--expire-file" in entry[0])
+    # The helper's time limit of 10 s, spelled as before, and the provider's bound for it.
+    assert "--timeout 10 " in command
+    assert provider_timeout == supervisor_client.supervision_timeouts(timeout=10, close_timeout=1)[1]
+    assert session._limit_task is None and _expiry_writes(session) == 0
+
+
+async def test_an_engine_stopped_allowance_adds_to_the_supervisors_and_the_providers_bound(session, harness):
+    read = AsyncMock(return_value=EngineStoppedSeconds(seconds=0.0))
+    assert await harness.run(read, allowance=300.0) == "transcript"
+    assert _launch_timeout(harness.launch_command) == pytest.approx(LIMIT + 300.0)
+    plain = supervisor_client.supervision_timeouts(timeout=LIMIT, close_timeout=1)[1]
+    assert harness.provider_timeout == pytest.approx(plain + 300.0)
+
+
+async def test_without_engine_stopped_seconds_the_harness_ends_at_its_time_limit(session, harness):
+    read = AsyncMock(return_value=EngineStoppedSeconds(seconds=0.0))
+    assert await harness.run(read) == "transcript"
+    # Asked once, at the limit, and ended on the answer.
+    assert read.await_count == 1
+    assert harness.ended_after >= LIMIT
+    # The end is the time limit's: a timeout in the receipt, and no stop that anybody asked for.
+    assert session.cleanup["timed_out"] and _expiry_writes(session) == 1
+    assert not session.expired and session.expire_reason is None
+    assert session._limit_task is None
+    await session.close(timeout=1)
+
+
+async def test_engine_stopped_seconds_are_left_out_of_the_time_limit(session, harness):
+    read = AsyncMock(return_value=EngineStoppedSeconds(seconds=1.0))
+    assert await harness.run(read) == "transcript"
+    # A harness whose model call stood stopped for 1 s runs that much past its limit, and no further.
+    assert harness.ended_after >= LIMIT + 1.0
+    assert read.await_count == 2
+    assert session.cleanup["timed_out"] and not session.expired
+
+
+async def test_a_harness_in_a_tool_at_the_limit_ends_at_once_whatever_was_credited_before(session, harness):
+    # 0.4 s were credited while it ran, and no model call is open when the limit so moved falls.
+    read = AsyncMock(return_value=EngineStoppedSeconds(seconds=0.4))
+    assert await harness.run(read) == "transcript"
+    assert harness.ended_after >= LIMIT + 0.4
+    # One reading moved the limit and the next ended the harness: nothing was waited for.
+    assert read.await_count == 2
+
+
+async def test_engine_stopped_seconds_above_the_allowance_are_not_counted(session, harness):
+    read = AsyncMock(return_value=EngineStoppedSeconds(seconds=3600.0))
+    assert await harness.run(read, allowance=0.5) == "transcript"
+    assert harness.ended_after >= LIMIT + 0.5
+    # At the limit plus the allowance the harness ends without another reading.
+    assert read.await_count == 1
+
+
+async def test_an_open_call_at_the_limit_is_waited_for_and_the_harness_ends_on_its_return(session, harness):
+    ended_while_open = []
+
+    async def read():
+        read.count += 1
+        if read.count <= 10:
+            # The call opened before the limit and has not returned: what it stood stopped is not known yet.
+            ended_while_open.append(harness.ended_after is not None)
+            return EngineStoppedSeconds(seconds=0.0, uncounted_call_opened_at=harness.started_at + LIMIT / 2)
+        # It returned with 0.05 s, which does not cover the time since the limit.
+        return EngineStoppedSeconds(seconds=0.05)
+
+    read.count = 0
+    assert await harness.run(read) == "transcript"
+    assert ended_while_open == [False] * 10
+    # The reading after its return moved the limit to one that had fallen before it was asked for: it ended it.
+    assert read.count == 11
+    assert harness.ended_after >= LIMIT + 9 * RECHECK
+
+
+async def test_an_open_call_that_returns_with_enough_seconds_moves_the_limit(session, harness):
+    async def read():
+        read.count += 1
+        if read.count <= 5:
+            return EngineStoppedSeconds(seconds=0.0, uncounted_call_opened_at=harness.started_at + LIMIT / 2)
+        return EngineStoppedSeconds(seconds=1.0)
+
+    read.count = 0
+    assert await harness.run(read) == "transcript"
+    assert harness.ended_after >= LIMIT + 1.0
+    assert read.count == 7
+
+
+async def test_an_open_call_that_opened_after_the_limit_is_not_waited_for(session, harness):
+    async def read():
+        read.count += 1
+        # Asked when the limit fell, so a call that opens a moment from now opens after it.
+        return EngineStoppedSeconds(seconds=0.0, uncounted_call_opened_at=monotonic() + 0.01)
+
+    read.count = 0
+    assert await harness.run(read) == "transcript"
+    assert read.count == 1
+    assert harness.ended_after >= LIMIT
+
+
+async def test_an_open_call_that_opened_before_the_limit_as_credited_is_waited_for(session, harness):
+    async def read():
+        read.count += 1
+        if 2 <= read.count <= 6:
+            # Opened after the plain limit and before the limit as moved by the 0.3 s credited.
+            opened_at = harness.started_at + LIMIT + 0.1
+            return EngineStoppedSeconds(seconds=0.3, uncounted_call_opened_at=opened_at)
+        return EngineStoppedSeconds(seconds=0.3)
+
+    read.count = 0
+    assert await harness.run(read) == "transcript"
+    assert read.count == 7
+    assert harness.ended_after >= LIMIT + 0.3 + 4 * RECHECK
+
+
+async def test_an_open_call_that_never_returns_ends_at_the_limit_plus_the_allowance(session, harness):
+    async def read():
+        read.count += 1
+        return EngineStoppedSeconds(seconds=0.0, uncounted_call_opened_at=harness.started_at)
+
+    read.count = 0
+    assert await harness.run(read, allowance=0.4) == "transcript"
+    assert harness.ended_after >= LIMIT + 0.4
+    assert read.count > 1
+
+
+async def test_unreadable_engine_stopped_seconds_end_the_harness_as_without_an_allowance(
+    session, harness, monkeypatch, caplog
+):
+    monkeypatch.setattr(sandbox_session, "_ENGINE_STOPPED_UNREAD_S", 0.2)
+    read = AsyncMock(side_effect=RuntimeError("model server unreachable"))
+    with caplog.at_level(logging.WARNING, logger=sandbox_session.LOG.name):
+        assert await harness.run(read) == "transcript"
+    assert harness.ended_after >= LIMIT + 0.2
+    assert read.await_count > 1
+    assert "engine-stopped seconds could not be read" in caplog.text
+    assert "RuntimeError: model server unreachable" in caplog.text
+    assert session.cleanup["timed_out"] and not session.expired
+
+
+async def test_a_reading_that_does_not_answer_counts_as_unread(session, harness, monkeypatch, caplog):
+    monkeypatch.setattr(sandbox_session, "_ENGINE_STOPPED_READ_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(sandbox_session, "_ENGINE_STOPPED_UNREAD_S", 0.15)
+
+    async def read():
+        await asyncio.Event().wait()
+
+    with caplog.at_level(logging.WARNING, logger=sandbox_session.LOG.name):
+        assert await harness.run(read) == "transcript"
+    assert harness.ended_after >= LIMIT + 0.15
+    assert "engine-stopped seconds could not be read" in caplog.text
+
+
+async def test_a_reading_that_fails_and_then_answers_is_taken(session, harness, monkeypatch, caplog):
+    monkeypatch.setattr(sandbox_session, "_ENGINE_STOPPED_UNREAD_S", 5.0)
+    answers = [RuntimeError("busy")] * 3 + [EngineStoppedSeconds(seconds=0.6)] * 2
+    read = AsyncMock(side_effect=answers)
+    with caplog.at_level(logging.WARNING, logger=sandbox_session.LOG.name):
+        assert await harness.run(read) == "transcript"
+    assert harness.ended_after >= LIMIT + 0.6
+    assert read.await_count == 5
+    assert "could not be read" not in caplog.text
+
+
+async def test_readings_that_follow_one_another_are_spaced_further_apart_up_to_the_ceiling(
+    session, harness, monkeypatch
+):
+    monkeypatch.setattr(sandbox_session, "_ENGINE_STOPPED_RECHECK_S", 0.02)
+    monkeypatch.setattr(sandbox_session, "_ENGINE_STOPPED_RECHECK_MAX_S", 0.08)
+    read_at = []
+
+    async def read():
+        read_at.append(monotonic())
+        if len(read_at) <= 6:
+            return EngineStoppedSeconds(seconds=0.0, uncounted_call_opened_at=harness.started_at)
+        return EngineStoppedSeconds(seconds=0.0)
+
+    assert await harness.run(read) == "transcript"
+    gaps = [later - earlier for earlier, later in zip(read_at, read_at[1:])]
+    # 0.02, 0.04, 0.08, and 0.08 from there on; a sleep is never shorter than asked.
+    assert len(gaps) == 6
+    assert all(gap >= wait - 0.001 for gap, wait in zip(gaps, [0.02, 0.04, 0.08, 0.08, 0.08, 0.08]))
+
+
+async def test_a_reading_that_moves_the_limit_ahead_is_waited_for_exactly_and_starts_the_spacing_again(
+    session, harness, monkeypatch
+):
+    monkeypatch.setattr(sandbox_session, "_ENGINE_STOPPED_RECHECK_S", 0.02)
+    monkeypatch.setattr(sandbox_session, "_ENGINE_STOPPED_RECHECK_MAX_S", 10.0)
+    read_at = []
+
+    async def read():
+        read_at.append(monotonic())
+        # Three readings wait for an open call, the fourth credits 1 s, and from the fifth on nothing is open.
+        if len(read_at) <= 3:
+            return EngineStoppedSeconds(seconds=0.0, uncounted_call_opened_at=harness.started_at)
+        return EngineStoppedSeconds(seconds=1.0)
+
+    assert await harness.run(read) == "transcript"
+    # The fifth reading came at the moved limit and ended the harness. Had it come after a doubled wait instead
+    # (0.16 s after the fourth), it would have found the limit not fallen yet and more readings would follow.
+    assert len(read_at) == 5
+    assert read_at[4] - harness.started_at >= LIMIT + 1.0
+    assert harness.ended_after >= LIMIT + 1.0
+
+
+async def test_an_expire_file_that_cannot_be_written_is_tried_again_until_it_is(session, harness, caplog):
+    read = AsyncMock(return_value=EngineStoppedSeconds(seconds=0.0))
+    written = harness._upload
+    attempts = []
+
+    async def upload(source, target):
+        if target == EXPIRE_MARKER:
+            attempts.append(monotonic())
+            if len(attempts) <= 2:
+                raise OSError("sandbox upload failed")
+        await written(source, target)
+
+    session.sandbox.upload.side_effect = upload
+    with caplog.at_level(logging.WARNING, logger=sandbox_session.LOG.name):
+        assert await harness.run(read) == "transcript"
+    # Two failed writes and the one that ended the harness, with one warning for the failures.
+    assert len(attempts) == 3
+    assert caplog.text.count("could not be ended at its time limit") == 1
+    assert session.cleanup["timed_out"] and not session.expired
+
+
+async def test_a_harness_that_ends_while_its_expire_file_cannot_be_written_is_left_alone(session, harness):
+    read = AsyncMock(return_value=EngineStoppedSeconds(seconds=0.0))
+    attempts = []
+
+    async def upload(source, target):
+        if target == EXPIRE_MARKER:
+            attempts.append(monotonic())
+            if len(attempts) == 2:
+                # The harness finishes by itself while the writes fail.
+                harness._finish.set()
+            raise OSError("sandbox upload failed")
+
+    session.sandbox.upload.side_effect = upload
+    assert await harness.run(read) == "transcript"
+    assert 2 <= len(attempts) <= 3
+    assert session.cleanup == RECEIPT and session._limit_task is None
+
+
+async def test_a_harness_that_finishes_before_its_limit_is_not_ended(session, receipt_reader):
+    read = AsyncMock(return_value=EngineStoppedSeconds(seconds=0.0))
+    limit_tasks = []
+
+    async def exec_(command, **_):
+        if "--expire-file" in command:
+            limit_tasks.append(session._limit_task)
+        return OK
+
+    session.sandbox.exec.side_effect = exec_
+    result = await session.execute(
+        stage_activation=AsyncMock(return_value=SandboxCommand(argv=["worker"])),
+        collect=AsyncMock(return_value="transcript"),
+        timeout=10,
+        close_timeout=1,
+        engine_stopped=EngineStoppedAllowance(allowance_s=300.0, read=read),
+    )
+    assert result == "transcript"
+    await asyncio.gather(*limit_tasks, return_exceptions=True)
+    assert [task.cancelled() for task in limit_tasks] == [True]
+    assert session._limit_task is None and _expiry_writes(session) == 0
+    read.assert_not_awaited()
+    assert session.cleanup == RECEIPT
+
+
+async def test_a_cancelled_activation_stops_watching_its_time_limit(session, harness):
+    read = AsyncMock(return_value=EngineStoppedSeconds(seconds=0.0))
+    activation = asyncio.create_task(harness.run(read, limit=10))
+    for _ in range(200):
+        if harness.limit_task is not None:
+            break
+        await asyncio.sleep(0.01)
+    activation.cancel()
+    await asyncio.gather(activation, return_exceptions=True)
+    await asyncio.gather(harness.limit_task, return_exceptions=True)
+    assert harness.limit_task.cancelled()
+    assert _expiry_writes(session) == 0
+    read.assert_not_awaited()
+
+
+async def test_an_engine_stopped_allowance_needs_uploads_that_do_not_wait_for_the_harness(session):
+    session.sandbox.uploads_independent_of_execs = False
+    stage = AsyncMock(return_value=SandboxCommand(argv=["worker"]))
+    with pytest.raises(ExpiryUnsupportedError, match="engine-stopped allowance"):
+        await session.execute(
+            stage_activation=stage,
+            collect=AsyncMock(return_value="transcript"),
+            timeout=10,
+            close_timeout=1,
+            engine_stopped=EngineStoppedAllowance(allowance_s=300.0, read=AsyncMock()),
+        )
+    # Refused before anything was staged: the session can still run without the allowance.
+    stage.assert_not_awaited()
+    assert await execute(session) == "transcript"
+
+
+async def test_an_engine_stopped_allowance_cannot_be_combined_with_a_pause_allowance(session):
+    stage = AsyncMock(return_value=SandboxCommand(argv=["worker"]))
+    with pytest.raises(ValueError, match="cannot be combined with a pause allowance"):
+        await session.execute(
+            stage_activation=stage,
+            collect=AsyncMock(return_value="transcript"),
+            timeout=10,
+            close_timeout=1,
+            pause_allowance_s=60.0,
+            engine_stopped=EngineStoppedAllowance(allowance_s=300.0, read=AsyncMock()),
+        )
+    stage.assert_not_awaited()

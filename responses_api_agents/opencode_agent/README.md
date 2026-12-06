@@ -323,6 +323,44 @@ HLE, HLE Diamond, GPQA and APEX Shortlist need no Environment Server setting: th
 Environment Servers grant the agent none. This agent rejects a required `direct_http` grant with a 422, so a
 benchmark whose Resources server serves its tools over direct HTTP does not pair with it.
 
+## Engine-stopped seconds and the time limit
+
+`timeout` counts every second of an activation. A training framework that stops its inference engine
+while it trains keeps the activation's model call open through the stop, and those seconds then pass on
+the time limit although nothing worked on the call. `engine_stopped_allowance_seconds` leaves them out,
+up to that many seconds for one activation:
+
+```yaml
+timeout: 3600
+engine_stopped_allowance_seconds: 18000
+```
+
+The Model Server keeps the seconds as its engine reports them, so it must set `engine_stopped_seconds: true`
+(see the vLLM model server's README). The agent has the Model Server start a record for the rollout attempt
+when an activation starts and drop it when the activation ends, and reads it when the time limit falls.
+Seconds reported by then move the limit by as much, and it is read again when the moved limit falls; with no
+more of them, the harness ends exactly as at `timeout`, with the same reply. A model call that is open then
+with its seconds not yet known (the engine has no state route, or it cannot be read) is waited for if it
+opened before the limit fell, since it may have stood stopped all its time; the harness ends when that call
+returns without enough seconds, and at `timeout` plus the allowance in any case. While it waits so, or while a
+stop that began just before the limit lasts, the agent reads at growing intervals of up to 15 seconds, and
+the harness can end that much after its exact limit, never before it.
+
+An activation can therefore last up to `timeout` plus the allowance. The supervisor in the sandbox and the
+provider get that sum as their bound, and whatever bounds the activation from outside must cover it: the
+sandbox's `ttl_s`, the Environment Server's episode timeout, and a training framework's own rollout timeout.
+
+The seconds are read by the agent server from the Model Server and never from inside the sandbox, so
+nothing the harness runs can lengthen its own limit by writing a file. If the Model Server's record cannot be
+started, the activation runs without the allowance and a warning says so; if it cannot be read for 30 seconds
+once the limit has fallen, the harness ends then.
+
+A session seed is refused with a 422 in two cases. The first is a sandbox provider whose file uploads wait for
+the running harness: the agent ends the harness at the limit it keeps by writing a file while the harness
+runs. OpenSandbox with `operations.background_exec`, and the Local and Bubblewrap providers, upload without
+waiting. The second is a session that checkpoints pause, whose paused time the supervisor already leaves out
+of `timeout`.
+
 ## Model endpoint
 
 In a sandbox session, OpenCode calls the Gym model server named by `model_server` at the

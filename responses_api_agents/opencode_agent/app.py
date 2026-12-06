@@ -29,6 +29,7 @@ from asyncio import Semaphore
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path, PurePosixPath
 from shlex import quote
 from time import monotonic, time
@@ -58,6 +59,8 @@ from nemo_gym.agents import (
     BaseResponsesAPIAgentConfig,
     Body,
     CleanupReceipt,
+    EngineStoppedAllowance,
+    EngineStoppedSeconds,
     LaunchFinished,
     LaunchStopped,
     NotResumable,
@@ -75,7 +78,7 @@ from nemo_gym.agents import (
     stop_and_confirm_cleanup,
     verification_failure_fields,
 )
-from nemo_gym.client import apply_rollout_prefix
+from nemo_gym.client import apply_rollout_prefix, get_response_json, raise_for_status
 from nemo_gym.config import ModelServerRef, ResourcesServerRef, get_global_config_dict
 from nemo_gym.core import (
     AGENT_ROUTE_FAILED,
@@ -206,6 +209,9 @@ _CONNECTION_ERROR = re.compile(
     re.IGNORECASE,
 )
 _LIVENESS_TIMEOUT_S = 60.0
+# How long the Model Server may take to start a rollout's engine-stopped record before an activation, or to drop it
+# after one.
+_ENGINE_STOPPED_RECORD_TIMEOUT_S = 10.0
 
 
 def _is_model_endpoint_failure(error: object) -> bool:
@@ -809,6 +815,19 @@ class OpenCodeAgentConfig(BaseResponsesAPIAgentConfig):
     system_prompt: Optional[str] = None
     system_prompt_mode: Literal["append", "replace"] = "append"
     timeout: int = 900
+    engine_stopped_allowance_seconds: float | None = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Leave out of `timeout` the seconds a sandbox session's model calls stood open while their inference "
+            "engine was not serving (a training framework stops it for its own step), up to this many seconds for "
+            "one activation. The Model Server keeps those seconds as its engine reports them, so it must set "
+            "`engine_stopped_seconds: true`. An activation can then last up to `timeout` plus this allowance, so "
+            "the sandbox's `ttl_s` and the Environment Server's episode timeout must cover that. Unset, `timeout` "
+            "counts every second. A seed is refused for a session that checkpoints pause, and on a sandbox provider "
+            "whose file uploads wait for the running harness."
+        ),
+    )
     extra_args: list[str] = []
     opencode_config: dict[str, Any] = Field(default_factory=dict)
     context_window: int = 262144
@@ -2012,6 +2031,16 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                 )
         if self.config.context_window <= 0 or self.config.timeout <= 0:
             raise HTTPException(422, "OpenCode context window and execution timeout must be positive")
+        if (
+            self.config.engine_stopped_allowance_seconds is not None
+            and self.checkpoint_participant is not None
+            and not self._seed_restarts(body)
+        ):
+            # A checkpoint holds the harness's model calls itself and stops the same clock for them; the two kinds
+            # of held seconds can overlap, and nothing here tells them apart.
+            raise AgentSeedRejectedError(
+                "engine_stopped_allowance_seconds is not supported for a session that checkpoints pause"
+            )
         if not 0 < self.config.max_output_tokens <= self.config.context_window:
             raise HTTPException(
                 422, "OpenCode sandbox max_output_tokens must be positive and not exceed context_window"
@@ -2124,6 +2153,12 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         )
         prepared_directory = False
         try:
+            if self.config.engine_stopped_allowance_seconds is not None and not sandbox.uploads_independent_of_execs:
+                # The agent server ends the harness at the limit it keeps by writing a file while the harness runs.
+                raise AgentSeedRejectedError(
+                    "engine_stopped_allowance_seconds needs a sandbox provider whose file uploads do not wait for "
+                    "the running harness"
+                )
             if owns_sandbox:
                 await sandbox.start(spec)
                 # Providers need not create SandboxSpec.workdir. Never prepare a borrowed task here.
@@ -2829,6 +2864,77 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
         fields = verification_failure_fields()
         return response.model_copy(update=fields) if fields["failure_report"] is not None else response
 
+    async def _engine_stopped_seconds(self, rollout_id: str) -> EngineStoppedSeconds:
+        """The rollout's engine-stopped seconds as the Model Server has them now."""
+        asked_at = monotonic()
+        response = await self.server_client.request(
+            server_name=self.config.model_server.name,
+            url_path=f"/engine_stopped_seconds/{rollout_id}",
+            method="GET",
+            _control=True,
+        )
+        await raise_for_status(response)
+        body = await get_response_json(response)
+        # The Model Server answered after ``asked_at``, so a call that old then opened no earlier than this.
+        age = body["uncounted_open_call_age_s"]
+        return EngineStoppedSeconds(
+            seconds=float(body["seconds"]),
+            uncounted_call_opened_at=None if age is None else asked_at - float(age),
+        )
+
+    async def _engine_stopped_record(self, rollout_id: str, method: Literal["PUT", "DELETE"]) -> None:
+        """Have the Model Server start (``PUT``) or drop (``DELETE``) the rollout's engine-stopped record.
+
+        Bounded here: a call to another Gym server is otherwise retried for minutes. Like the reading, it goes
+        over the control pool, which data calls cannot use up.
+        """
+        async with asyncio.timeout(_ENGINE_STOPPED_RECORD_TIMEOUT_S):
+            response = await self.server_client.request(
+                server_name=self.config.model_server.name,
+                url_path=f"/engine_stopped_seconds/{rollout_id}",
+                method=method,
+                _control=True,
+            )
+            await raise_for_status(response)
+            await response.read()
+
+    async def _engine_stopped_allowance(self, state: OpenCodeSandboxSession) -> EngineStoppedAllowance | None:
+        """This activation's engine-stopped allowance, or None when the agent sets none.
+
+        The Model Server records a rollout's engine calls only while it has a record, which is started here,
+        empty: an earlier activation's seconds, or those of an earlier run that used the same rollout id, are not
+        this activation's. When it cannot be started the activation runs without the allowance: `timeout` then
+        counts every second, as it does without the setting.
+        """
+        allowance = self.config.engine_stopped_allowance_seconds
+        if allowance is None:
+            return None
+        rollout_id = state.request.episode_id.capture_key
+        try:
+            await self._engine_stopped_record(rollout_id, "PUT")
+        except Exception as error:
+            LOG.warning(
+                "OpenCode session %s runs without its engine-stopped allowance: the Model Server's record could not "
+                "be started (%s: %s)",
+                state.request.agent_session_id,
+                type(error).__name__,
+                error,
+            )
+            return None
+        return EngineStoppedAllowance(allowance_s=allowance, read=partial(self._engine_stopped_seconds, rollout_id))
+
+    async def _engine_stopped_done(self, state: OpenCodeSandboxSession) -> None:
+        """Have the Model Server drop the record of an activation that has ended; a failure only leaves it there."""
+        try:
+            await self._engine_stopped_record(state.request.episode_id.capture_key, "DELETE")
+        except Exception as error:
+            LOG.debug(
+                "OpenCode session %s left its engine-stopped record on the Model Server (%s: %s)",
+                state.request.agent_session_id,
+                type(error).__name__,
+                error,
+            )
+
     async def _session_response(
         self,
         state: OpenCodeSandboxSession,
@@ -2871,13 +2977,19 @@ class OpenCodeAgent(SimpleResponsesAPIAgent):
                         deadline=deadline,
                     )
                 else:
-                    await state.execute(
-                        self._launch_payload(state, body, prompt=prompt, system=system),
-                        media=media,
-                        timeout=timeout,
-                        close_timeout=self.config.session_close_timeout_seconds,
-                        deadline=deadline,
-                    )
+                    engine_stopped = await self._engine_stopped_allowance(state)
+                    try:
+                        await state.execute(
+                            self._launch_payload(state, body, prompt=prompt, system=system),
+                            media=media,
+                            timeout=timeout,
+                            close_timeout=self.config.session_close_timeout_seconds,
+                            deadline=deadline,
+                            engine_stopped=engine_stopped,
+                        )
+                    finally:
+                        if engine_stopped is not None:
+                            await self._engine_stopped_done(state)
         except TimeoutError as exc:
             if state.is_continuation and not state.session.launch_started:
                 raise _ActivationDeadlineExpired from None

@@ -51,6 +51,16 @@ from nemo_gym.sandbox.utils import read_text, upload_text
 
 LOG = logging.getLogger(__name__)
 
+# The wait between two readings of an activation's engine-stopped seconds once its time limit has fallen: it starts
+# at the first value and doubles up to the second while readings follow one another, so a harness ends at most
+# that much later than its limit, and harnesses that wait through a long stop read seldom.
+_ENGINE_STOPPED_RECHECK_S = 1.0
+_ENGINE_STOPPED_RECHECK_MAX_S = 15.0
+# How long one such reading may take; a longer one counts as failed.
+_ENGINE_STOPPED_READ_TIMEOUT_S = 10.0
+# How long those readings may fail, once the limit has fallen, before the harness ends as without an allowance.
+_ENGINE_STOPPED_UNREAD_S = 30.0
+
 
 # Shared runner uploaded by adapters; reads the bash source written by shell_assignments().
 HARNESS_RUNNER_FILE = "harness_runner.sh"
@@ -159,6 +169,31 @@ class ExpiryUnsupportedError(Exception):
 
 
 @dataclass(frozen=True)
+class EngineStoppedSeconds:
+    """What an activation's model calls have stood open while their inference engine was not serving.
+
+    ``uncounted_call_opened_at`` is set while a call is open whose seconds are not in ``seconds`` yet, because
+    they are not known until it returns: when the first such call opened, on ``time.monotonic`` of the process
+    that asks, and never later than it truly did.
+    """
+
+    seconds: float
+    uncounted_call_opened_at: float | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class EngineStoppedAllowance:
+    """Leave engine-stopped seconds out of an activation's time limit, up to ``allowance_s``.
+
+    ``read`` answers for the activation at the moment it is asked. It is asked by the agent server, never from
+    inside the sandbox, so nothing the harness runs can lengthen its own limit.
+    """
+
+    allowance_s: float
+    read: Callable[[], Awaitable[EngineStoppedSeconds]]
+
+
+@dataclass(frozen=True)
 class HarnessPauseResult:
     """The outcome of ``SandboxSession.pause_harness`` or ``continue_harness``.
 
@@ -262,6 +297,7 @@ class SandboxSession[Artifacts]:
     _session_root: str | None = field(default=None, init=False)
     _stage_task: asyncio.Future[SandboxCommand] | None = field(default=None, init=False)
     _exec_task: asyncio.Task[SandboxExecResult] | None = field(default=None, init=False)
+    _limit_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _finalize_task: asyncio.Task[None] | None = field(default=None, init=False)
     _close_task: asyncio.Task[None] | None = field(default=None, init=False)
     _collect: Callable[[], Awaitable[Artifacts]] | None = field(default=None, init=False)
@@ -424,6 +460,7 @@ class SandboxSession[Artifacts]:
         close_timeout: float,
         deadline: float | None = None,
         pause_allowance_s: float = 0.0,
+        engine_stopped: EngineStoppedAllowance | None = None,
     ) -> Artifacts:
         """Run once, preserving captured artifacts even when execution raises.
 
@@ -436,9 +473,23 @@ class SandboxSession[Artifacts]:
         longer pause than the allowance fails the execution, so pause only within it, or stop instead.
         It is also the longest one pause may last: past it the supervisor ends the harness as at its
         time limit, so a harness is not left paused when nobody continues it.
+
+        With ``engine_stopped`` the time limit does not count the seconds the activation's model calls stood open
+        while their inference engine was not serving, up to the allowance. The supervisor and the provider then
+        get the limit plus the allowance as their own bound, and this session ends the harness, as at its time
+        limit, once its time less those seconds reaches ``timeout`` (see ``_end_at_time_limit``).
         """
         if self.closing or self._stage_task is not None:
             raise RuntimeError(f"{self.harness} sandbox session is closing or already activated")
+        if engine_stopped is not None and pause_allowance_s > 0:
+            # The supervisor's deadline does not run while the harness is paused, and this session's would.
+            raise ValueError("an engine-stopped allowance cannot be combined with a pause allowance")
+        if engine_stopped is not None and not self.sandbox.uploads_independent_of_execs:
+            # Ending the harness at the limit is a file its supervisor watches for, written while the harness runs.
+            raise ExpiryUnsupportedError(
+                f"the {self.harness} sandbox's provider cannot end a running harness at a time limit the agent "
+                "server keeps, which an engine-stopped allowance needs"
+            )
         # Register both hooks before yielding, so close can fence preparation too.
         self._collect = collect
         self._stage_task = asyncio.create_task(self._stage(stage_activation))
@@ -454,13 +505,15 @@ class SandboxSession[Artifacts]:
             # The supervisor counts whole centiseconds; less than one cannot run the harness.
             if remaining < 0.01:
                 raise TimeoutError(f"{self.harness} activation deadline expired before launch")
+            # The harness's own bound: the limit, plus what an engine-stopped allowance may add to it.
+            bound = remaining if engine_stopped is None else remaining + engine_stopped.allowance_s
             cleanup_timeout, provider_timeout = supervision_timeouts(
-                timeout=remaining, close_timeout=close_timeout, pause_allowance=pause_allowance_s
+                timeout=bound, close_timeout=close_timeout, pause_allowance=pause_allowance_s
             )
             command_line = supervised_launch_command(
                 session_dir=self.session_dir,
                 command=command.argv,
-                timeout=remaining,
+                timeout=bound,
                 cleanup_timeout=cleanup_timeout,
                 pausable=self.pausable,
                 # One pause may use the whole allowance; a longer one ends the harness (see the supervisor).
@@ -468,9 +521,129 @@ class SandboxSession[Artifacts]:
                 pause_mode=self.pause_mode,
             )
             self.launch_started = True
+            if engine_stopped is not None:
+                self._limit_task = asyncio.create_task(
+                    self._end_at_time_limit(
+                        limit_at=monotonic() + remaining, engine_stopped=engine_stopped, close_timeout=close_timeout
+                    )
+                )
             return asyncio.create_task(self._exec_launch(command_line, provider_timeout=provider_timeout))
 
-        return await self._run_launch(launch, close_timeout=close_timeout)
+        try:
+            return await self._run_launch(launch, close_timeout=close_timeout)
+        finally:
+            limit_task, self._limit_task = self._limit_task, None
+            if limit_task is not None:
+                limit_task.cancel()
+
+    async def _end_at_time_limit(
+        self, *, limit_at: float, engine_stopped: EngineStoppedAllowance, close_timeout: float
+    ) -> None:
+        """End the harness, as at its time limit, once its time less its engine-stopped seconds reaches the limit.
+
+        ``limit_at`` is when the limit falls with no such seconds. The seconds are read when the limit falls, and
+        what they are then moves it: a limit that so lies ahead again is waited for and read at again; one that had
+        fallen when the reading was asked for ends the harness. A call that is open with its seconds not known yet
+        may have stood stopped all its time, so while one is open that opened before the limit as credited so far,
+        the harness is not ended; one that opened after it changes nothing, since the limit had fallen before it.
+        The allowance bounds all of it: at ``limit_at`` plus the allowance the harness ends in any case.
+
+        A limit that lies ahead is met exactly. Readings that wait for an open call, or follow a limit that keeps
+        moving by less than their wait, are spaced further apart each time (see ``_ENGINE_STOPPED_RECHECK_S``), so
+        a harness can then end later than its exact limit by up to ``_ENGINE_STOPPED_RECHECK_MAX_S``, never
+        earlier. The one exception is a reading that cannot be had for ``_ENGINE_STOPPED_UNREAD_S``: the harness
+        then ends as it would without an allowance, and a warning says so.
+        """
+        credited = 0.0
+        unread_since: float | None = None
+        recheck = _ENGINE_STOPPED_RECHECK_S
+        wait = limit_at - monotonic()
+        try:
+            while True:
+                await asyncio.sleep(max(wait, 0.0))
+                if credited >= engine_stopped.allowance_s:
+                    break
+                # A reading tells of a moment no earlier than this one.
+                asked_at = monotonic()
+                try:
+                    async with asyncio.timeout(_ENGINE_STOPPED_READ_TIMEOUT_S):
+                        reading = await engine_stopped.read()
+                except Exception as error:
+                    now = monotonic()
+                    if unread_since is None:
+                        unread_since = now
+                    if now - unread_since >= _ENGINE_STOPPED_UNREAD_S:
+                        LOG.warning(
+                            "%s engine-stopped seconds could not be read for %.0f s (%s: %s); the harness ends at "
+                            "its time limit with %.1f s credited",
+                            self.harness,
+                            now - unread_since,
+                            type(error).__name__,
+                            error,
+                            credited,
+                        )
+                        break
+                    wait, recheck = recheck, min(recheck * 2, _ENGINE_STOPPED_RECHECK_MAX_S)
+                    continue
+                unread_since = None
+                credited = max(credited, min(max(reading.seconds, 0.0), engine_stopped.allowance_s))
+                limit_now = limit_at + credited
+                opened_at = reading.uncounted_call_opened_at
+                waits_for_call = (
+                    opened_at is not None
+                    and opened_at < limit_now
+                    and asked_at < limit_at + engine_stopped.allowance_s
+                )
+                if asked_at >= limit_now and not waits_for_call:
+                    break
+                ahead = limit_now - monotonic()
+                if ahead >= recheck:
+                    # The limit lies ahead: wait for exactly that, and space the readings anew from there.
+                    wait, recheck = ahead, _ENGINE_STOPPED_RECHECK_S
+                else:
+                    # The limit has fallen, or will before the next reading is due: readings then follow one
+                    # another, further apart each time.
+                    wait, recheck = recheck, min(recheck * 2, _ENGINE_STOPPED_RECHECK_MAX_S)
+            await self._end_harness_at_time_limit(credited=credited, close_timeout=close_timeout)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOG.exception(
+                "%s could not be ended at its time limit; its supervisor ends it at the limit plus the allowance",
+                self.harness,
+            )
+
+    async def _end_harness_at_time_limit(self, *, credited: float, close_timeout: float) -> None:
+        """Write the supervisor's expire file until it is written or the harness has ended.
+
+        The harness then ends exactly as at its own deadline, and its receipt records ``timed_out``. Not
+        ``expire()``: that marks a rollout stop, which this is not. A write that fails is tried again: the
+        supervisor's own bound is the limit plus the whole allowance, which one failed write must not grant.
+        """
+
+        def ended() -> bool:
+            return (
+                self.closing
+                or self.sandbox_stopped
+                or self.cleanup is not None
+                or (self._exec_task is not None and self._exec_task.done())
+            )
+
+        if ended():
+            return
+        LOG.info("%s reached its time limit with %.1f engine-stopped seconds left out", self.harness, credited)
+        warned = False
+        while not ended():
+            try:
+                await self._request_expiry(timeout=close_timeout)
+                return
+            except Exception as error:
+                if not warned:
+                    LOG.warning(
+                        "%s could not be ended at its time limit (%s); trying again until it ends", self.harness, error
+                    )
+                    warned = True
+                await asyncio.sleep(_ENGINE_STOPPED_RECHECK_S)
 
     async def _exec_launch(self, command_line: str, *, provider_timeout: float) -> SandboxExecResult:
         """Run the supervised launch; if its connection is lost after the supervisor started, wait for its receipt.

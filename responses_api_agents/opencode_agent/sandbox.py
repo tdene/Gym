@@ -23,6 +23,7 @@ from nemo_gym.agents import (
     HARNESS_RUNNER_SCRIPT,
     REQUEST_GZIP_SCRIPT,
     AgentSessionState,
+    EngineStoppedAllowance,
     NothingCapturedError,
     RestoredLaunch,
     SandboxCommand,
@@ -475,6 +476,7 @@ class OpenCodeSandboxSession(AgentSessionState):
         close_timeout: float,
         deadline: float | None = None,
         pause_allowance_s: float = 0.0,
+        engine_stopped: EngineStoppedAllowance | None = None,
     ) -> str:
         """Run through the common lifecycle; the adapter validates terminal events."""
         artifacts = await self.session.execute(
@@ -484,6 +486,7 @@ class OpenCodeSandboxSession(AgentSessionState):
             close_timeout=close_timeout,
             deadline=deadline,
             pause_allowance_s=pause_allowance_s,
+            engine_stopped=engine_stopped,
         )
         if self.session.closing:
             raise asyncio.CancelledError
