@@ -158,7 +158,9 @@ timeouts do not help a full cluster.
 ## Retries: creates yes, commands no
 
 `create.retries` bounds allocation attempts; Gym cleans up known failed sandboxes and attempts to reap
-orphans when creation times out. `create.outcome_policy` selects whether another attempt is allowed.
+orphans when creation times out. A reap that fails and may succeed later is tried again when a later
+create attempt starts and when the provider closes. `create.outcome_policy` selects whether another attempt
+is allowed.
 
 `operations.retries` bounds retries of eligible runtime requests, such as status, endpoint and log reads.
 `operations.outcome_policy` selects `retry` or `fail`; the provider also checks replay safety. A retry rule
@@ -229,6 +231,11 @@ Things to know:
     --domain "$OPENSANDBOX_DOMAIN" --api-key "$OPENSANDBOX_API_KEY" \
     --run-id <run-id> --user <user> --reap
   ```
+
+  The tool asks again, three times at most, for a list page that fails with 408, 425, 429, a 5xx status
+  or a transport error. If the page still fails, it deletes the sandboxes it did list and reads the
+  listing again. A listing that is still incomplete at the end is reported, and the exit status is 1:
+  run the tool again.
 
 - **No `apt-get` per sandbox.** A tool install per rollout is 10–40 s of network time times
   thousands of rollouts, plus a failure point. Bake tools into the image; mount the agent binary

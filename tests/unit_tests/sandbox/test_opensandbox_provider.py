@@ -6007,6 +6007,366 @@ async def test_orphan_delete_permission_and_missing_semantics(monkeypatch, statu
     assert any(event.http_status == status for event in log.report.events.values()) is (status != 404)
 
 
+@dataclass
+class FlakyLifecycleService(FakeLifecycleService):
+    """A management API whose listing fails while ``list_error`` is set: for every attempt, or for those named."""
+
+    list_error: Exception | None = None
+    failing_attempts: set[str] | None = None
+
+    async def list_sandboxes(self, filter: Any) -> SimpleNamespace:
+        attempts = set((filter.metadata or {}).values())
+        if self.list_error is not None and (self.failing_attempts is None or attempts & self.failing_attempts):
+            self.filters.append(filter)
+            raise self.list_error
+        return await super().list_sandboxes(filter)
+
+
+class RequestTimeoutSandbox(FakeSandbox):
+    """A create whose request ends at the SDK's own timeout: the client never learns the sandbox's id."""
+
+    @classmethod
+    async def create(cls, **kwargs: Any) -> "FakeSandbox":
+        from opensandbox.exceptions import SandboxInternalException
+
+        cls.created_kwargs = kwargs
+        raise SandboxInternalException("Network connectivity error: read", cause=httpx.ReadTimeout("read"))
+
+
+def install_request_timeouts(monkeypatch: pytest.MonkeyPatch, service: FakeLifecycleService) -> None:
+    install_lifecycle(monkeypatch, service)
+    monkeypatch.setattr(
+        opensandbox_provider,
+        "_require_opensandbox_sdk",
+        lambda: (RequestTimeoutSandbox, FakeConnectionConfig, object, FakePlatformSpec, object),
+    )
+
+
+async def finished_reap_retry(provider: Any) -> None:
+    retry = provider._reap_retry
+    if retry is not None:
+        await asyncio.wait_for(asyncio.gather(retry, return_exceptions=True), timeout=1)
+    # A gather of tasks that have ended returns at once: this gives their done callbacks their turn.
+    await asyncio.sleep(0)
+
+
+def busy() -> Exception:
+    from opensandbox.exceptions import SandboxApiException
+
+    return SandboxApiException("busy", status_code=503)
+
+
+def forbidden() -> Exception:
+    from opensandbox.exceptions import SandboxApiException
+
+    return SandboxApiException("forbidden", status_code=403)
+
+
+async def test_a_reap_that_could_not_list_is_retried_when_the_next_create_attempt_starts(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A request that ends at the SDK's timeout leaves a sandbox only the listing can find: a listing that fails
+    then must not leave that sandbox to its TTL."""
+    service = FlakyLifecycleService(sandboxes=[], list_error=busy())
+    install_request_timeouts(monkeypatch, service)
+    provider = opensandbox_provider.OpenSandboxProvider(operations={"retries": 0}, probe={"command": None})
+    attempt_key = f"{provider._attribution.key_prefix}{opensandbox_provider.CREATE_ATTEMPT_KEY}"
+    spec = SandboxSpec(image="image:tag", ready_timeout_s=1200)
+
+    with caplog.at_level(logging.WARNING, logger=opensandbox_provider.LOGGER.name):
+        with raises_failure(PROVIDER_CREATE_TIMEOUT):
+            await provider._create_once(spec)
+    left_behind = dict(RequestTimeoutSandbox.created_kwargs["metadata"])
+    assert list(provider._unreaped_creates) == [left_behind[attempt_key]]
+    assert "it is tried again when a create attempt starts" in caplog.text
+    assert service.killed == [] and provider._reap_retry is None
+
+    # The service lists again. The next attempt starts a retry, which finds what the first attempt left behind.
+    service.list_error = None
+    service.sandboxes = [orphan("left-behind", left_behind, state="RUNNING"), orphan("unrelated", {})]
+    with raises_failure(PROVIDER_CREATE_TIMEOUT):
+        await provider._create_once(spec)
+    await finished_reap_retry(provider)
+    assert service.killed == ["left-behind"]
+    assert provider._unreaped_creates == {} and provider._reap_retry is None
+
+    # With nothing remembered, an attempt starts no retry and lists only for its own reap.
+    listed = len(service.filters)
+    with raises_failure(PROVIDER_CREATE_TIMEOUT):
+        await provider._create_once(spec)
+    assert provider._reap_retry is None and len(service.filters) == listed + 1
+
+
+async def test_a_retried_reap_is_not_recorded_for_the_request_that_started_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = FlakyLifecycleService(sandboxes=[], list_error=busy())
+    install_request_timeouts(monkeypatch, service)
+    provider = opensandbox_provider.OpenSandboxProvider(operations={"retries": 0}, probe={"command": None})
+    attempt_key = f"{provider._attribution.key_prefix}{opensandbox_provider.CREATE_ATTEMPT_KEY}"
+    spec = SandboxSpec(image="image:tag", ready_timeout_s=1200)
+
+    # The first reap is part of its create: its failed listing is recorded for that request.
+    with RequestFailureLog.capture() as log:
+        with raises_failure(PROVIDER_CREATE_TIMEOUT):
+            await provider._create_once(spec)
+    assert any(event.http_status == 503 for event in log.report.events.values())
+    first = RequestTimeoutSandbox.created_kwargs["metadata"][attempt_key]
+
+    # The listing keeps failing for the first attempt only. The second attempt starts the retry, which fails,
+    # and its own reap lists without a failure: nothing of the retry is in the second request's record.
+    service.failing_attempts = {first}
+    with RequestFailureLog.capture() as log:
+        with raises_failure(PROVIDER_CREATE_TIMEOUT):
+            await provider._create_once(spec)
+        await finished_reap_retry(provider)
+    # Three listings in all: the first reap and its retry for the first attempt, the second attempt's own reap.
+    assert sorted(filter.metadata[attempt_key] == first for filter in service.filters) == [False, True, True]
+    assert list(provider._unreaped_creates) == [first]
+    assert not any(event.http_status == 503 for event in log.report.events.values())
+
+
+@pytest.mark.parametrize(
+    ("sandboxes", "list_error", "kill_error", "found", "remembered"),
+    [
+        (["owned-id"], busy, None, [], ["owned"]),
+        (["owned-id"], None, busy, [], ["owned"]),
+        (["owned-id"], forbidden, None, [], []),
+        (["owned-id"], None, forbidden, [], []),
+        (["owned-id"], None, None, ["owned-id"], []),
+        ([], None, None, [], []),
+    ],
+    ids=[
+        "the listing failed",
+        "the delete failed",
+        "the listing was refused",
+        "the delete was refused",
+        "deleted",
+        "nothing was listed",
+    ],
+)
+async def test_only_a_reap_that_may_succeed_later_is_remembered(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sandboxes: list[str],
+    list_error: Any,
+    kill_error: Any,
+    found: list[str],
+    remembered: list[str],
+) -> None:
+    service = FlakyLifecycleService(
+        sandboxes=[orphan(sandbox_id, {"attempt": "owned"}) for sandbox_id in sandboxes],
+        list_error=list_error and list_error(),
+        kill_error=kill_error and kill_error(),
+    )
+    install_lifecycle(monkeypatch, service)
+    provider = opensandbox_provider.OpenSandboxProvider(operations={"retries": 0})
+    with caplog.at_level(logging.WARNING, logger=opensandbox_provider.LOGGER.name):
+        result = await provider._reap_orphaned_create({"attempt": "owned"}, "attempt")
+    assert [item["id"] for item in result] == found
+    assert list(provider._unreaped_creates) == remembered
+    assert ("it is tried again" in caplog.text) is bool(remembered)
+
+
+async def test_a_retry_ends_at_its_first_failure_and_the_next_one_waits_and_starts_with_another_create(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    service = FlakyLifecycleService(
+        sandboxes=[orphan(sandbox_id, {"attempt": attempt}) for sandbox_id, attempt in (("b", "two"), ("c", "three"))],
+        list_error=busy(),
+    )
+    install_lifecycle(monkeypatch, service)
+    provider = opensandbox_provider.OpenSandboxProvider(operations={"retries": 0})
+    for attempt in ("one", "two", "three"):
+        assert await provider._reap_orphaned_create({"attempt": attempt}, "attempt") == []
+    assert list(provider._unreaped_creates) == ["one", "two", "three"]
+    listed = len(service.filters)
+
+    # The listing answers for every attempt but the first. The retry asks once, for the first, and ends there.
+    service.failing_attempts = {"one"}
+    provider._start_reap_retry()
+    await finished_reap_retry(provider)
+    assert service.killed == [] and len(service.filters) == listed + 1
+    assert list(provider._unreaped_creates) == ["two", "three", "one"]
+
+    # No retry starts for a while after one that failed.
+    assert provider._reap_retry_not_before > asyncio.get_running_loop().time()
+    provider._start_reap_retry()
+    assert provider._reap_retry is None
+
+    # The next retry starts with the others and reaps them before it meets the first again.
+    provider._reap_retry_not_before = 0.0
+    provider._start_reap_retry()
+    await finished_reap_retry(provider)
+    assert service.killed == ["b", "c"]
+    assert list(provider._unreaped_creates) == ["one"]
+
+    # A failure that no later reap can change ends the retries of that create.
+    service.list_error = forbidden()
+    provider._reap_retry_not_before = 0.0
+    with caplog.at_level(logging.WARNING, logger=opensandbox_provider.LOGGER.name):
+        provider._start_reap_retry()
+        await finished_reap_retry(provider)
+    assert provider._unreaped_creates == {}
+    assert "it is not tried again" in caplog.text
+
+
+async def test_aclose_retries_every_remembered_reap_and_says_what_is_left(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    service = FlakyLifecycleService(
+        sandboxes=[orphan("first", {"attempt": "one"}), orphan("second", {"attempt": "two"})],
+        list_error=busy(),
+    )
+    install_lifecycle(monkeypatch, service)
+    provider = opensandbox_provider.OpenSandboxProvider(operations={"retries": 0})
+    for attempt in ("one", "two"):
+        assert await provider._reap_orphaned_create({"attempt": attempt}, "attempt") == []
+
+    # The listing answers for the second attempt only: aclose() goes on past the first, and says what it leaves.
+    service.failing_attempts = {"one"}
+    with caplog.at_level(logging.WARNING, logger=opensandbox_provider.LOGGER.name):
+        await provider.aclose()
+    assert service.killed == ["second"]
+    assert list(provider._unreaped_creates) == ["one"]
+    assert "1 timed-out OpenSandbox creates could not be reaped" in caplog.text
+
+    # A listing that answers by then lets aclose() reap the rest, and it has nothing to report.
+    service.list_error = None
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=opensandbox_provider.LOGGER.name):
+        await provider.aclose()
+    assert service.killed == ["second", "first"]
+    assert provider._unreaped_creates == {}
+    assert "could not be reaped" not in caplog.text
+
+
+async def test_one_retry_runs_at_a_time_and_a_create_does_not_wait_for_it(
+    fake_opensandbox_sdk: None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    listing = asyncio.Event()
+
+    class HungListingService(FakeLifecycleService):
+        async def list_sandboxes(self, filter: Any) -> SimpleNamespace:
+            self.filters.append(filter)
+            listing.set()
+            await asyncio.get_running_loop().create_future()
+            raise AssertionError("the listing never answers")
+
+    service = HungListingService(sandboxes=[])
+    install_lifecycle(monkeypatch, service)
+    # install_lifecycle makes every create hang; these creates answer at once.
+    monkeypatch.setattr(
+        opensandbox_provider,
+        "_require_opensandbox_sdk",
+        lambda: (FakeSandbox, FakeConnectionConfig, object, FakePlatformSpec, object),
+    )
+    provider = opensandbox_provider.OpenSandboxProvider(
+        operations={"retries": 0, "close_timeout_s": 0.2}, probe={"command": None}
+    )
+    provider._remember_unreaped_create({"attempt": "one"}, "attempt")
+
+    await asyncio.wait_for(provider.create(SandboxSpec(image="image:tag")), timeout=5)
+    await asyncio.wait_for(listing.wait(), timeout=1)
+    retry = provider._reap_retry
+    assert retry is not None and not retry.done()
+    await asyncio.wait_for(provider.create(SandboxSpec(image="image:tag")), timeout=5)
+    assert provider._reap_retry is retry and not retry.done()
+    assert len(service.filters) == 1
+
+    # aclose() ends the retry that is still listing and retries once more within its close timeout. A create
+    # attempt that starts meanwhile starts no second retry.
+    listing.clear()
+    with caplog.at_level(logging.WARNING, logger=opensandbox_provider.LOGGER.name):
+        closing = asyncio.create_task(provider.aclose())
+        await asyncio.wait_for(listing.wait(), timeout=1)
+        last = provider._reap_retry
+        assert retry.cancelled() and last is not None and last is not retry
+        provider._start_reap_retry()
+        assert provider._reap_retry is last
+        await asyncio.wait_for(closing, timeout=5)
+    assert provider._reap_retry is None and len(service.filters) == 2
+    assert list(provider._unreaped_creates) == ["one"]
+    assert "1 timed-out OpenSandbox creates could not be reaped" in caplog.text
+
+
+async def test_a_retried_reap_cancels_the_open_request_of_the_create_whose_sandbox_it_deleted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A create that ran out of its attempt budget keeps its request open when the listing fails. Once a retry
+    deletes the sandbox, no answer is left to wait for."""
+    cancelled: list[bool] = []
+
+    class HungSandbox(FakeSandbox):
+        @classmethod
+        async def create(cls, **kwargs: Any) -> "FakeSandbox":
+            cls.created_kwargs = kwargs
+            try:
+                await asyncio.get_running_loop().create_future()
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+            return cls()
+
+    service = FlakyLifecycleService(sandboxes=[], list_error=busy())
+    install_lifecycle(monkeypatch, service)
+    monkeypatch.setattr(
+        opensandbox_provider,
+        "_require_opensandbox_sdk",
+        lambda: (HungSandbox, FakeConnectionConfig, object, FakePlatformSpec, object),
+    )
+    provider = opensandbox_provider.OpenSandboxProvider(
+        create={"timeout_s": 0.05}, operations={"retries": 0}, probe={"command": None}
+    )
+    with raises_failure(PROVIDER_CREATE_TIMEOUT):
+        await provider._create_once(SandboxSpec(image="image:tag", ready_timeout_s=0.05))
+    assert len(provider._abandoned_creates) == 1 and len(provider._abandoned_requests) == 1
+    assert len(provider._unreaped_creates) == 1 and cancelled == []
+
+    service.list_error = None
+    service.sandboxes = [orphan("left-behind", dict(HungSandbox.created_kwargs["metadata"]))]
+    provider._start_reap_retry()
+    await finished_reap_retry(provider)
+    await asyncio.wait_for(asyncio.gather(*provider._abandoned_creates), timeout=1)
+    await asyncio.sleep(0)  # the done callbacks of the abandoned create's task, as in finished_reap_retry
+    assert service.killed == ["left-behind"] and cancelled == [True]
+    assert provider._abandoned_creates == set() and provider._abandoned_requests == {}
+    assert provider._unreaped_creates == {}
+
+
+async def test_the_last_retry_and_the_abandoned_creates_share_one_close_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class HungListingService(FakeLifecycleService):
+        async def list_sandboxes(self, filter: Any) -> SimpleNamespace:
+            await asyncio.get_running_loop().create_future()
+            raise AssertionError("the listing never answers")
+
+    install_lifecycle(monkeypatch, HungListingService(sandboxes=[]))
+    provider = opensandbox_provider.OpenSandboxProvider(operations={"retries": 0})
+    # Nothing to retry: the whole timeout is left, a bounded one or none.
+    assert await provider._retry_unreaped_creates_at_close(5) == 5
+    assert await provider._retry_unreaped_creates_at_close(None) is None
+
+    # A retry that uses up the timeout leaves none of it, and the create stays remembered.
+    provider._remember_unreaped_create({"attempt": "one"}, "attempt")
+    left = await asyncio.wait_for(provider._retry_unreaped_creates_at_close(0.05), timeout=5)
+    assert left is not None and 0 <= left < 0.05
+    assert list(provider._unreaped_creates) == ["one"] and provider._reap_retry is None
+
+
+def test_the_oldest_remembered_create_is_dropped_above_the_cap(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(opensandbox_provider, "UNREAPED_CREATES_MAX", 2)
+    provider = opensandbox_provider.OpenSandboxProvider()
+    with caplog.at_level(logging.WARNING, logger=opensandbox_provider.LOGGER.name):
+        for attempt in ("one", "two", "three"):
+            provider._remember_unreaped_create({"attempt": attempt}, "attempt")
+    assert list(provider._unreaped_creates) == ["two", "three"]
+    assert "More than 2 timed-out OpenSandbox creates wait for their reap to be retried" in caplog.text
+
+
 @pytest.mark.parametrize("read_case", ["running", "recovered", "client-deadline-read"])
 async def test_background_client_wait_expiry_preserves_last_running_observation(
     monkeypatch: pytest.MonkeyPatch, read_case: str

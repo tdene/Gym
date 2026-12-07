@@ -172,6 +172,15 @@ left behind by the attempt's metadata key, deletes it and cancels the create req
 deletes the sandbox the server's answer names. `aclose()` waits up to `operations.close_timeout_s` for
 those requests.
 
+A request that ended at the SDK's own timeout leaves no answer to wait for, so the lookup is then the only
+way to its sandbox, and a lookup that answers without finding the sandbox is final. The provider remembers
+an attempt whose lookup or delete failed in a way a later try can change: it ran out of time, or
+`operations.outcome_policy` retries the failure. It remembers 10,000 attempts at most. When the next create
+attempt starts, it reaps for the remembered attempts again in the background, one at a time. A retry that
+fails ends there, and none starts for a minute. `aclose()` retries every remembered attempt once more and
+then waits for the open requests, both within one `operations.close_timeout_s`, and logs how many attempts
+it could not reap. Their sandboxes run until the service expires them (`ttl_s`, or the lease when one is set).
+
 Set `create.renew_ttl_s` and `create.renew_interval_s` to keep every sandbox on a lease
 (`renew_ttl_s: 1200`, `renew_interval_s: 300`, `renew_timeout_s: 30`). The lease is off in the shipped config.
 A config that checkpoints sandboxes should set it: a server that crashes leaves its sandboxes running, a

@@ -15,6 +15,7 @@
 """OpenSandbox provider implementation."""
 
 import asyncio
+import contextvars
 import functools
 import hashlib
 import importlib.metadata
@@ -255,6 +256,8 @@ def _inspect_oom_evidence(inspect: str) -> str | None:
 # Per-attempt metadata key (under the attribution prefix): the only handle on a sandbox whose create
 # request never returned, so a timed-out attempt can find and delete what it started.
 CREATE_ATTEMPT_KEY = "create-attempt"
+# How many timed-out creates whose reap failed a provider remembers for a retry; above it the oldest is dropped.
+UNREAPED_CREATES_MAX = 10_000
 # Metadata key (under the attribution prefix) that marks a sidecar's sandbox with the sidecar's name, so cleanup and
 # dashboards can tell it from a task sandbox.
 SIDECAR_KEY = "sidecar"
@@ -1322,6 +1325,15 @@ class OpenSandboxProvider:
         self._renewals: dict[str, asyncio.Task[None]] = {}
         # Creates whose caller gave up; each deletes its sandbox once the server answers.
         self._abandoned_creates: set[asyncio.Task[None]] = set()
+        # The open request of each abandoned create, by attempt: a retried reap that deletes its sandbox cancels it.
+        self._abandoned_requests: dict[str, asyncio.Future[Any]] = {}
+        # Timed-out creates whose reap failed and may succeed later, by attempt: the metadata scope that finds the
+        # attempt's sandbox, and the attempt's metadata key. They are retried when a create attempt starts and at
+        # aclose().
+        self._unreaped_creates: dict[str, tuple[dict[str, str], str]] = {}
+        self._reap_retry: asyncio.Task[None] | None = None
+        # The event loop's time before which no retry starts, set when a retry fails.
+        self._reap_retry_not_before = 0.0
         # Background command polls by sandbox, and the checkpoint polling scopes open on each sandbox.
         self._command_polls: dict[str, set[_BackgroundCommandPoll]] = {}
         self._checkpoint_poll_scopes: dict[str, int] = {}
@@ -1645,8 +1657,11 @@ class OpenSandboxProvider:
         """Close provider-owned resources."""
         for sandbox_id in list(self._renewals):
             await self._stop_renewal(sandbox_id)
+        # The failed reaps and the abandoned creates share one close timeout. The reaps go first: one that deletes
+        # an abandoned create's sandbox cancels its request.
+        close_timeout_s = await self._retry_unreaped_creates_at_close(self._operations.close_timeout_s)
         if self._abandoned_creates:
-            _, pending = await asyncio.wait(self._abandoned_creates, timeout=self._operations.close_timeout_s)
+            _, pending = await asyncio.wait(self._abandoned_creates, timeout=close_timeout_s)
             if pending:
                 LOGGER.warning(
                     "Cancelling %d abandoned OpenSandbox creates the server has not answered; "
@@ -2781,6 +2796,8 @@ class OpenSandboxProvider:
         A ``sidecar`` gets none of the deployment's setup (``setup.env``, ``setup.commands``, the create probe):
         that is written for task images and runs a shell, which a service image may lack.
         """
+        # Sandboxes that earlier attempts left behind hold capacity this attempt may be waiting for.
+        self._start_reap_retry()
         # A lease caps the spec's TTL; the renewals then keep the sandbox alive up to the spec's lifetime.
         ttl_s = spec.ttl_s
         if self._create.renew_ttl_s is not None:
@@ -2879,7 +2896,7 @@ class OpenSandboxProvider:
             try:
                 sandbox = await asyncio.wait_for(asyncio.shield(create), timeout=timeout_s)
             except BaseException:
-                self._reap_abandoned_create(create)
+                self._reap_abandoned_create(create, metadata[attempt_key])
                 raise
             if sandbox is None:
                 raise opensandbox_failure(
@@ -2947,16 +2964,19 @@ class OpenSandboxProvider:
             self._start_renewal(handle, spec.ttl_s, lifetime_s=None, created_at=created_at)
         return handle
 
-    def _reap_abandoned_create(self, create: asyncio.Future[Any]) -> None:
+    def _reap_abandoned_create(self, create: asyncio.Future[Any], attempt: str) -> None:
         async def reap() -> None:
             try:
                 sandbox = await create
             except BaseException:
                 return
+            finally:
+                self._abandoned_requests.pop(attempt, None)
             handle = SandboxHandle(sandbox_id=str(sandbox.id), provider_name=self.name, raw=sandbox)
             LOGGER.warning("Deleting OpenSandbox sandbox %s made by an abandoned create", handle.sandbox_id)
             await self._cleanup_failed_create_handle(handle)
 
+        self._abandoned_requests[attempt] = create
         task = asyncio.create_task(reap())
         self._abandoned_creates.add(task)
         task.add_done_callback(self._abandoned_creates.discard)
@@ -3047,7 +3067,8 @@ class OpenSandboxProvider:
         run's attribution metadata and this attempt's unique key. Each match is deleted and described
         (``id``, ``state``, ``reason``, ``message``) so the caller can tell a pod that never left
         ``PENDING`` from one that was merely slow. Failures are logged, never raised: the create's own
-        timeout error is the one the caller must see.
+        timeout error is the one the caller must see. A reap that failed and may succeed later is
+        remembered, and ``_retry_unreaped_creates`` tries it again.
         """
         scope = {
             key: metadata[key] for key in (f"{self._attribution.key_prefix}{RUN_KEY}", attempt_key) if key in metadata
@@ -3059,10 +3080,122 @@ class OpenSandboxProvider:
         except Exception as e:
             if not isinstance(e, NgFailureEvent):
                 observe_failure(opensandbox_failure(operation="reap_orphaned_create", cause=e))
+            remembered = attempt_key in scope and self._is_retryable_reap_error(e)
+            if remembered:
+                self._remember_unreaped_create(scope, attempt_key)
             LOGGER.warning(
-                "Could not reap the sandbox left by a timed-out OpenSandbox create; scope=%s; error=%r", scope, e
+                "Could not reap the sandbox left by a timed-out OpenSandbox create%s; scope=%s; error=%r",
+                "; it is tried again when a create attempt starts and at aclose()" if remembered else "",
+                scope,
+                e,
             )
             return []
+
+    def _is_retryable_reap_error(self, error: BaseException) -> bool:
+        """Whether a later reap can end differently: this one ran out of time, or the operations policy retries it."""
+        if isinstance(error, TimeoutError):
+            return True
+        policy = self._operations.outcome_policy
+        return (
+            isinstance(error, NgFailureEvent)
+            and failure_outcome_policy(error, config=policy, classification=policy.classification)
+            == OutcomeAction.RETRY
+        )
+
+    def _remember_unreaped_create(self, scope: dict[str, str], attempt_key: str) -> None:
+        self._unreaped_creates[scope[attempt_key]] = (scope, attempt_key)
+        if len(self._unreaped_creates) > UNREAPED_CREATES_MAX:
+            del self._unreaped_creates[next(iter(self._unreaped_creates))]
+            LOGGER.warning(
+                "More than %d timed-out OpenSandbox creates wait for their reap to be retried; the oldest is "
+                "forgotten, and its sandbox may run until its TTL",
+                UNREAPED_CREATES_MAX,
+            )
+
+    def _start_reap_retry(self) -> None:
+        """Start a retry of the remembered reaps, unless one runs, one failed lately or none is remembered.
+
+        The retry is not part of the create that starts it: it runs in an empty context, so what it fails at is
+        logged and not recorded for that create's request, and the create does not wait for it.
+        """
+        if not self._unreaped_creates or self._reap_retry is not None:
+            return
+        if asyncio.get_running_loop().time() < self._reap_retry_not_before:
+            return
+        retry = asyncio.create_task(self._retry_unreaped_creates(stop_at_failure=True), context=contextvars.Context())
+        self._reap_retry = retry
+        retry.add_done_callback(self._forget_reap_retry)
+
+    def _forget_reap_retry(self, retry: asyncio.Task[None]) -> None:
+        if self._reap_retry is retry:
+            self._reap_retry = None
+
+    async def _retry_unreaped_creates(self, *, stop_at_failure: bool) -> None:
+        """Reap again for each remembered create, one at a time, and forget the creates whose reap ended.
+
+        With ``stop_at_failure`` the first reap that fails ends the retry, and none starts for
+        ``ORPHAN_REAP_TIMEOUT_S``: a service that does not answer is asked once in that time, however many
+        creates are remembered. The create that failed goes to the back, so the next retry starts with another.
+        A failure that no later reap can change is not retried again.
+        """
+        for attempt, (scope, attempt_key) in list(self._unreaped_creates.items()):
+            if self._unreaped_creates.pop(attempt, None) is None:
+                continue
+            try:
+                found = await asyncio.wait_for(
+                    self._delete_sandboxes_by_metadata(scope, attempt_key), timeout=ORPHAN_REAP_TIMEOUT_S
+                )
+            except Exception as e:
+                if not isinstance(e, NgFailureEvent):
+                    observe_failure(opensandbox_failure(operation="reap_orphaned_create", cause=e))
+                again = self._is_retryable_reap_error(e)
+                if again:
+                    self._unreaped_creates[attempt] = (scope, attempt_key)
+                LOGGER.warning(
+                    "Still could not reap the sandbox left by a timed-out OpenSandbox create%s; scope=%s; error=%r",
+                    "" if again else "; it is not tried again",
+                    scope,
+                    e,
+                )
+                if stop_at_failure:
+                    self._reap_retry_not_before = asyncio.get_running_loop().time() + ORPHAN_REAP_TIMEOUT_S
+                    return
+                continue
+            except BaseException:
+                # Cancelled mid-reap (aclose()): the create stays remembered for the last retry.
+                self._unreaped_creates[attempt] = (scope, attempt_key)
+                raise
+            request = self._abandoned_requests.get(attempt)
+            if found and request is not None:
+                # As after the first reap: the request's sandbox is deleted, so no answer is left to wait for.
+                request.cancel()
+
+    async def _retry_unreaped_creates_at_close(self, timeout_s: float | None) -> float | None:
+        """Retry every remembered reap once more within ``timeout_s``; return what is left of that time."""
+        retry = self._reap_retry
+        if retry is not None:
+            retry.cancel()
+            await asyncio.gather(retry, return_exceptions=True)
+            self._forget_reap_retry(retry)
+        if not self._unreaped_creates:
+            return timeout_s
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        # Held like a background retry, so a create attempt that starts meanwhile starts no second one.
+        last = asyncio.ensure_future(self._retry_unreaped_creates(stop_at_failure=False))
+        self._reap_retry = last
+        last.add_done_callback(self._forget_reap_retry)
+        _, pending = await asyncio.wait({last}, timeout=timeout_s)
+        if pending:
+            last.cancel()
+        await asyncio.gather(last, return_exceptions=True)
+        self._forget_reap_retry(last)
+        if self._unreaped_creates:
+            LOGGER.warning(
+                "%d timed-out OpenSandbox creates could not be reaped; their sandboxes may run until their TTL",
+                len(self._unreaped_creates),
+            )
+        return None if timeout_s is None else max(0.0, timeout_s - (loop.time() - started))
 
     async def _delete_sandboxes_by_metadata(self, scope: dict[str, str], attempt_key: str) -> list[dict[str, Any]]:
         AdapterFactory, SandboxFilter = _require_opensandbox_lifecycle_sdk()

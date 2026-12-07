@@ -21,6 +21,12 @@ USER_METADATA_KEY = "nemo-gym.nvidia.com/user"
 REQUEST_TIMEOUT_SECONDS = 30
 REAP_CONCURRENCY = 32
 REAP_SWEEPS = 3
+# A list page that fails is asked for again, as a busy service often answers the next request.
+LIST_PAGE_ATTEMPTS = 3
+LIST_PAGE_RETRY_SECONDS = 2.0
+RETRYABLE_LIST_STATUSES = frozenset({408, 425, 429})
+# What list_page returns for a page it could not read; a page's own JSON may be any value, null included.
+_FAILED_PAGE = object()
 
 
 async def cleanup_sandboxes(
@@ -33,7 +39,11 @@ async def cleanup_sandboxes(
     reap: bool,
     tls_verify: bool = False,
 ) -> int:
-    """List exact run-owned sandboxes and optionally delete them."""
+    """List exact run-owned sandboxes and optionally delete them.
+
+    Returns 0 when the whole listing was read and, with ``reap``, no match is left. A list page that keeps failing
+    ends the listing there: the matches listed before it are still deleted, and the result is 1, as more may exist.
+    """
     base_url = domain.strip().rstrip("/")
     if "://" not in base_url:
         base_url = f"{protocol}://{base_url}"
@@ -59,18 +69,38 @@ async def cleanup_sandboxes(
         timeout=timeout,
     ) as session:
 
-        async def list_matches() -> list[dict[str, Any]]:
+        async def list_page(page: int) -> object:
+            """Read one page of the listing in ``LIST_PAGE_ATTEMPTS`` tries at most; ``_FAILED_PAGE`` if it failed."""
+            for attempt in range(1, LIST_PAGE_ATTEMPTS + 1):
+                try:
+                    async with session.get(
+                        f"{base_url}/v1/sandboxes",
+                        allow_redirects=False,
+                        params={"page": page, "pageSize": 100},
+                    ) as response:
+                        if 200 <= response.status < 300:
+                            return await response.json(content_type=None)
+                        failure = f"HTTP {response.status}"
+                        retry = response.status in RETRYABLE_LIST_STATUSES or response.status >= 500
+                except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as error:
+                    failure, retry = str(error) or type(error).__name__, True
+                if not retry or attempt == LIST_PAGE_ATTEMPTS:
+                    break
+                await asyncio.sleep(LIST_PAGE_RETRY_SECONDS * attempt)
+            print(
+                f"OpenSandbox list request failed -> {failure} (page {page}, after {attempt} attempt(s))",
+                file=sys.stderr,
+            )
+            return _FAILED_PAGE
+
+        async def list_matches() -> tuple[list[dict[str, Any]], bool]:
+            """The matches listed, and whether the whole listing was read."""
             matches: list[dict[str, Any]] = []
             page = 1
             while True:
-                async with session.get(
-                    f"{base_url}/v1/sandboxes",
-                    allow_redirects=False,
-                    params={"page": page, "pageSize": 100},
-                ) as response:
-                    if not 200 <= response.status < 300:
-                        raise ValueError(f"OpenSandbox list request failed -> HTTP {response.status}")
-                    payload = await response.json(content_type=None)
+                payload = await list_page(page)
+                if payload is _FAILED_PAGE:
+                    return matches, False
 
                 if not isinstance(payload, dict):
                     raise ValueError("OpenSandbox list response must be an object")
@@ -94,17 +124,18 @@ async def cleanup_sandboxes(
                         matches.append(item)
 
                 if not has_next_page:
-                    return matches
+                    return matches, True
                 page += 1
 
-        matches = await list_matches()
+        owner = f"run {scope[RUN_METADATA_KEY]!r} and user {scope[USER_METADATA_KEY]!r}"
+        incomplete = f"OpenSandbox cleanup failed: the listing is incomplete, more sandboxes of {owner} may exist"
+        matches, complete = await list_matches()
         action = "Deleting" if reap else "Would delete"
-        print(
-            f"{action} {len(matches)} OpenSandbox sandbox(es) "
-            f"for run {scope[RUN_METADATA_KEY]!r} and user {scope[USER_METADATA_KEY]!r}"
-        )
+        print(f"{action} {len(matches)} OpenSandbox sandbox(es) for {owner}")
         if not reap:
-            return 0
+            if not complete:
+                print(incomplete, file=sys.stderr)
+            return 0 if complete else 1
 
         semaphore = asyncio.Semaphore(REAP_CONCURRENCY)
 
@@ -129,17 +160,22 @@ async def cleanup_sandboxes(
 
         # Deletes race the cancelled workload's own teardown, and a list taken
         # while the set mutates can skip entries across page boundaries; sweep
-        # until a fresh list comes back empty, or a sweep stops progressing.
+        # until a fresh list comes back empty, or a sweep stops progressing. A listing that
+        # ended at a failed page is swept the same way: what it did list is deleted, then it
+        # is read again.
         for _ in range(REAP_SWEEPS):
             if not matches:
-                return 0
+                break
             failures = sum(await asyncio.gather(*(delete(item) for item in matches)))
             if failures == len(matches):
                 break
-            matches = await list_matches()
-        if not matches:
+            matches, complete = await list_matches()
+        if not matches and complete:
             return 0
-        print(f"{len(matches)} OpenSandbox sandbox(es) were not reaped", file=sys.stderr)
+        if matches:
+            print(f"{len(matches)} OpenSandbox sandbox(es) were not reaped", file=sys.stderr)
+        if not complete:
+            print(incomplete, file=sys.stderr)
         return 1
 
 

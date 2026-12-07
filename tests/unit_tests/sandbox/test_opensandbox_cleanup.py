@@ -278,8 +278,8 @@ def test_redirects_are_not_followed(monkeypatch: pytest.MonkeyPatch, capsys: pyt
 
     session = Session(Response(status=302))
     install_session(monkeypatch, session)
-    with pytest.raises(ValueError, match="list request failed -> HTTP 302"):
-        run_cleanup(reap=False)
+    assert run_cleanup(reap=False) == 1
+    assert "list request failed -> HTTP 302" in capsys.readouterr().err
     assert session.requests == [
         (
             "GET",
@@ -363,6 +363,134 @@ def test_reap_gives_up_after_bounded_sweeps(
 
     assert run_cleanup() == 1
     assert "1 OpenSandbox sandbox(es) were not reaped" in capsys.readouterr().err
+
+
+def list_requests(session: Session) -> list[object]:
+    return [kwargs["params"]["page"] for method, _url, kwargs in session.requests if method == "GET"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        Response(status=503),
+        Response(status=429),
+        Response(error=aiohttp.ClientConnectionError("reset")),
+        Response(error=asyncio.TimeoutError()),
+    ],
+    ids=["HTTP 503", "HTTP 429", "connection lost", "timed out"],
+)
+def test_a_failed_list_page_is_asked_for_again(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], failure: Response
+) -> None:
+    monkeypatch.setattr(cleanup_sandboxes, "LIST_PAGE_RETRY_SECONDS", 0)
+    url = "https://sandbox.example/v1/sandboxes/sandbox-a"
+    session = Session(
+        page([sandbox("first")], has_next_page=True),
+        failure,
+        page([sandbox("sandbox-a")]),
+        page([]),
+        delete_responses={
+            "https://sandbox.example/v1/sandboxes/first": Response(status=204),
+            url: Response(status=204),
+        },
+    )
+    install_session(monkeypatch, session)
+
+    assert run_cleanup() == 0
+    # Page 2 failed once and was read at the second try; the last request is the confirming re-list.
+    assert list_requests(session) == [1, 2, 2, 1]
+    assert [method for method, _url, _kwargs in session.requests].count("DELETE") == 2
+    assert "list request failed" not in capsys.readouterr().err
+
+
+def test_a_list_page_that_keeps_failing_ends_the_listing_and_what_it_listed_is_deleted(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cleanup_sandboxes, "LIST_PAGE_RETRY_SECONDS", 0)
+    base = "https://sandbox.example/v1/sandboxes"
+    failed_page = [Response(status=503)] * cleanup_sandboxes.LIST_PAGE_ATTEMPTS
+    session = Session(
+        page([sandbox("first")], has_next_page=True),
+        *failed_page,
+        page([sandbox("second")], has_next_page=True),
+        *failed_page,
+        page([], has_next_page=True),
+        *failed_page,
+        delete_responses={f"{base}/first": Response(status=204), f"{base}/second": Response(status=204)},
+    )
+    install_session(monkeypatch, session)
+
+    assert run_cleanup() == 1
+    deletes = [url for method, url, _kwargs in session.requests if method == "DELETE"]
+    assert deletes == [f"{base}/first", f"{base}/second"]
+    assert list_requests(session) == [1, 2, 2, 2] * 3
+    errors = capsys.readouterr().err
+    assert "list request failed -> HTTP 503 (page 2, after 3 attempt(s))" in errors
+    assert (
+        "OpenSandbox cleanup failed: the listing is incomplete, "
+        "more sandboxes of run 'job-7' and user 'alice' may exist"
+    ) in errors
+    assert "were not reaped" not in errors
+
+
+def test_a_reap_whose_listing_is_whole_at_the_re_list_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cleanup_sandboxes, "LIST_PAGE_RETRY_SECONDS", 0)
+    url = "https://sandbox.example/v1/sandboxes/first"
+    session = Session(
+        page([sandbox("first")], has_next_page=True),
+        *[Response(status=503)] * cleanup_sandboxes.LIST_PAGE_ATTEMPTS,
+        page([]),
+        delete_responses={url: Response(status=204)},
+    )
+    install_session(monkeypatch, session)
+
+    assert run_cleanup() == 0
+    assert [url for method, url, _kwargs in session.requests if method == "DELETE"] == [url]
+
+
+@pytest.mark.parametrize("reap", [False, True])
+def test_a_listing_that_fails_at_its_first_page_deletes_nothing_and_fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], reap: bool
+) -> None:
+    monkeypatch.setattr(cleanup_sandboxes, "LIST_PAGE_RETRY_SECONDS", 0)
+    session = Session(*[Response(status=500)] * cleanup_sandboxes.LIST_PAGE_ATTEMPTS)
+    install_session(monkeypatch, session)
+
+    assert run_cleanup(reap=reap) == 1
+    # One listing, tried LIST_PAGE_ATTEMPTS times: a reap with nothing to delete does not list again.
+    assert [method for method, _url, _kwargs in session.requests] == ["GET"] * cleanup_sandboxes.LIST_PAGE_ATTEMPTS
+    output = capsys.readouterr()
+    assert ("Deleting 0" if reap else "Would delete 0") in output.out
+    assert "OpenSandbox cleanup failed: the listing is incomplete" in output.err
+
+
+def test_an_audit_of_an_incomplete_listing_fails_and_deletes_nothing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cleanup_sandboxes, "LIST_PAGE_RETRY_SECONDS", 0)
+    session = Session(
+        page([sandbox("first")], has_next_page=True),
+        *[Response(status=503)] * cleanup_sandboxes.LIST_PAGE_ATTEMPTS,
+    )
+    install_session(monkeypatch, session)
+
+    assert run_cleanup(reap=False) == 1
+    assert all(method == "GET" for method, _url, _kwargs in session.requests)
+    output = capsys.readouterr()
+    assert "Would delete 1 OpenSandbox sandbox" in output.out
+    assert "OpenSandbox cleanup failed: the listing is incomplete" in output.err
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+def test_a_list_request_the_service_refuses_is_not_asked_for_again(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], status: int
+) -> None:
+    session = Session(Response(status=status))
+    install_session(monkeypatch, session)
+
+    assert run_cleanup() == 1
+    assert [method for method, _url, _kwargs in session.requests] == ["GET"]
+    assert f"list request failed -> HTTP {status} (page 1, after 1 attempt(s))" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
