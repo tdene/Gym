@@ -18,6 +18,8 @@ from nemo_gym.sandbox.providers.opensandbox import cleanup_sandboxes
 SCRIPT = Path(cleanup_sandboxes.__file__)
 SBATCH_SCRIPT = Path("benchmarks/nemotron_3.5_super/sbatch_external_vllm.sh")
 TEST_ACCESS_KEY = "fixture-access-key"  # pragma: allowlist secret
+# The metadata filter of the listing for run "job-7" and user "alice", as run_cleanup asks by default.
+LIST_FILTER = "nemo-gym.nvidia.com%2Frun=job-7&nemo-gym.nvidia.com%2Fuser=alice"
 
 
 class Response:
@@ -175,12 +177,12 @@ def test_cleanup_uses_one_pool_and_deletes_only_exact_run_and_user(monkeypatch: 
         (
             "GET",
             "https://sandbox.example/v1/sandboxes",
-            {"allow_redirects": False, "params": {"page": 1, "pageSize": 100}},
+            {"allow_redirects": False, "params": {"page": 1, "pageSize": 100, "metadata": LIST_FILTER}},
         ),
         (
             "GET",
             "https://sandbox.example/v1/sandboxes",
-            {"allow_redirects": False, "params": {"page": 2, "pageSize": 100}},
+            {"allow_redirects": False, "params": {"page": 2, "pageSize": 100, "metadata": LIST_FILTER}},
         ),
     ]
     assert {url for method, url, _kwargs in session.requests if method == "DELETE"} == set(delete_responses)
@@ -284,7 +286,7 @@ def test_redirects_are_not_followed(monkeypatch: pytest.MonkeyPatch, capsys: pyt
         (
             "GET",
             "https://sandbox.example/v1/sandboxes",
-            {"allow_redirects": False, "params": {"page": 1, "pageSize": 100}},
+            {"allow_redirects": False, "params": {"page": 1, "pageSize": 100, "metadata": LIST_FILTER}},
         )
     ]
 
@@ -481,7 +483,7 @@ def test_an_audit_of_an_incomplete_listing_fails_and_deletes_nothing(
     assert "OpenSandbox cleanup failed: the listing is incomplete" in output.err
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 404])
+@pytest.mark.parametrize("status", [401, 403, 404])
 def test_a_list_request_the_service_refuses_is_not_asked_for_again(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], status: int
 ) -> None:
@@ -491,6 +493,129 @@ def test_a_list_request_the_service_refuses_is_not_asked_for_again(
     assert run_cleanup() == 1
     assert [method for method, _url, _kwargs in session.requests] == ["GET"]
     assert f"list request failed -> HTTP {status} (page 1, after 1 attempt(s))" in capsys.readouterr().err
+
+
+def list_params(session: Session) -> list[object]:
+    return [kwargs["params"] for method, _url, kwargs in session.requests if method == "GET"]
+
+
+def test_the_listing_asks_the_service_for_its_own_run_and_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The service lists the run's sandboxes, not every sandbox the access key sees: every page carries the filter."""
+    base = "https://sandbox.example/v1/sandboxes"
+    session = Session(
+        page([sandbox("sandbox-a")], has_next_page=True),
+        page([sandbox("sandbox-b")]),
+        page([]),
+        delete_responses={f"{base}/sandbox-a": Response(status=204), f"{base}/sandbox-b": Response(status=204)},
+    )
+    install_session(monkeypatch, session)
+
+    assert run_cleanup() == 0
+    assert list_params(session) == [
+        {"page": 1, "pageSize": 100, "metadata": LIST_FILTER},
+        {"page": 2, "pageSize": 100, "metadata": LIST_FILTER},
+        {"page": 1, "pageSize": 100, "metadata": LIST_FILTER},
+    ]
+    # Each key and value is percent-encoded once; the HTTP client encodes the whole value once more.
+    assert cleanup_sandboxes.metadata_filter({"a/b": "c d&e=f%"}) == "a%2Fb=c%20d%26e%3Df%25"
+
+
+def test_the_filter_has_the_form_the_sdk_sends() -> None:
+    """The provider lists through the SDK; the tool must ask the service in the same form."""
+    adapter = pytest.importorskip("opensandbox.adapters.sandboxes_adapter")
+    for scope in (
+        {"nemo-gym.nvidia.com/run": "job-7", "nemo-gym.nvidia.com/user": "alice"},
+        {"a/b": "c d&e=f%", "plain": "x.y_z-1"},
+    ):
+        assert cleanup_sandboxes.metadata_filter(scope) == adapter.encode_metadata_filter(scope)
+
+
+def test_the_filter_is_one_query_parameter_on_the_wire() -> None:
+    """aiohttp builds the request's URL with yarl: the filter's own "&" and "=" must not split the parameter."""
+    yarl = pytest.importorskip("yarl")
+    scope = {"nemo-gym.nvidia.com/run": "job-7", "nemo-gym.nvidia.com/user": "alice"}
+    url = yarl.URL("https://sandbox.example/v1/sandboxes").update_query(
+        {"page": 1, "pageSize": 100, "metadata": cleanup_sandboxes.metadata_filter(scope)}
+    )
+    assert url.raw_query_string == (
+        "page=1&pageSize=100&metadata=nemo-gym.nvidia.com%252Frun%3Djob-7%26nemo-gym.nvidia.com%252Fuser%3Dalice"
+    )
+    assert url.query["metadata"] == LIST_FILTER
+
+
+@pytest.mark.parametrize("status", [400, 422])
+def test_a_service_that_does_not_take_the_filter_is_listed_without_it(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], status: int
+) -> None:
+    url = "https://sandbox.example/v1/sandboxes/sandbox-a"
+    session = Session(
+        Response(status=status),
+        page([sandbox("wrong-run", run_id="job-8")], has_next_page=True),
+        page([sandbox("sandbox-a")]),
+        page([]),
+        delete_responses={url: Response(status=204)},
+    )
+    install_session(monkeypatch, session)
+
+    assert run_cleanup() == 0
+    # The first page is asked again without the filter; so are the pages after it and the confirming re-list.
+    assert list_params(session) == [
+        {"page": 1, "pageSize": 100, "metadata": LIST_FILTER},
+        {"page": 1, "pageSize": 100},
+        {"page": 2, "pageSize": 100},
+        {"page": 1, "pageSize": 100},
+    ]
+    assert [url for method, url, _kwargs in session.requests if method == "DELETE"] == [url]
+    assert f"with a metadata filter failed -> HTTP {status}" in capsys.readouterr().err
+
+
+def test_the_filter_is_dropped_at_a_later_try_of_the_first_page_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cleanup_sandboxes, "LIST_PAGE_RETRY_SECONDS", 0)
+    session = Session(Response(status=503), Response(status=400), page([]))
+    install_session(monkeypatch, session)
+
+    assert run_cleanup() == 0
+    assert list_params(session) == [
+        {"page": 1, "pageSize": 100, "metadata": LIST_FILTER},
+        {"page": 1, "pageSize": 100, "metadata": LIST_FILTER},
+        {"page": 1, "pageSize": 100},
+    ]
+
+
+@pytest.mark.parametrize("status", [400, 422])
+def test_a_listing_that_fails_with_and_without_the_filter_fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], status: int
+) -> None:
+    session = Session(Response(status=status), Response(status=status))
+    install_session(monkeypatch, session)
+
+    assert run_cleanup() == 1
+    assert list_params(session) == [
+        {"page": 1, "pageSize": 100, "metadata": LIST_FILTER},
+        {"page": 1, "pageSize": 100},
+    ]
+    errors = capsys.readouterr().err
+    assert f"list request failed -> HTTP {status} (page 1, after 1 attempt(s))" in errors
+    assert "OpenSandbox cleanup failed: the listing is incomplete" in errors
+
+
+def test_a_400_after_the_first_page_does_not_drop_the_filter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first page of a listing shows whether the service takes the filter; a later 400 is a failed page."""
+    url = "https://sandbox.example/v1/sandboxes/first"
+    session = Session(
+        page([sandbox("first")], has_next_page=True),
+        Response(status=400),
+        page([]),
+        delete_responses={url: Response(status=204)},
+    )
+    install_session(monkeypatch, session)
+
+    assert run_cleanup() == 0
+    assert list_params(session) == [
+        {"page": 1, "pageSize": 100, "metadata": LIST_FILTER},
+        {"page": 2, "pageSize": 100, "metadata": LIST_FILTER},
+        {"page": 1, "pageSize": 100, "metadata": LIST_FILTER},
+    ]
 
 
 @pytest.mark.parametrize(

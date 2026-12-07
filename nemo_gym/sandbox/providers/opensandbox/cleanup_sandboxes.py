@@ -27,6 +27,17 @@ LIST_PAGE_RETRY_SECONDS = 2.0
 RETRYABLE_LIST_STATUSES = frozenset({408, 425, 429})
 # What list_page returns for a page it could not read; a page's own JSON may be any value, null included.
 _FAILED_PAGE = object()
+# How a service that does not take the list API's metadata filter answers a listing asked with it.
+FILTER_NOT_TAKEN_STATUSES = frozenset({400, 422})
+
+
+def metadata_filter(scope: Mapping[str, str]) -> str:
+    """``scope`` as the value of the list API's ``metadata`` query parameter.
+
+    The parameter holds a query string of its own: ``key=value`` pairs joined by ``&``, with every key and value
+    percent-encoded. The HTTP client encodes that whole string once more when it puts it into the request's URL.
+    """
+    return urllib.parse.urlencode(scope, safe="", quote_via=urllib.parse.quote)
 
 
 async def cleanup_sandboxes(
@@ -43,6 +54,11 @@ async def cleanup_sandboxes(
 
     Returns 0 when the whole listing was read and, with ``reap``, no match is left. A list page that keeps failing
     ends the listing there: the matches listed before it are still deleted, and the result is 1, as more may exist.
+
+    The service is asked for the run's and the user's sandboxes only, through the list API's metadata filter, so a
+    listing is as long as the run is large, not as long as everything the access key sees. Each listed sandbox is
+    still checked against the run and the user here: the check leaves out what a service lists beyond the filter,
+    and cannot find what a service leaves out. A service that does not take the filter is listed without it.
     """
     base_url = domain.strip().rstrip("/")
     if "://" not in base_url:
@@ -68,22 +84,35 @@ async def cleanup_sandboxes(
         headers={"OPEN-SANDBOX-API-KEY": access_key},
         timeout=timeout,
     ) as session:
+        # Emptied when the service does not take the filter: the listing then holds every sandbox the key sees.
+        list_filter = {"metadata": metadata_filter(scope)}
 
         async def list_page(page: int) -> object:
             """Read one page of the listing in ``LIST_PAGE_ATTEMPTS`` tries at most; ``_FAILED_PAGE`` if it failed."""
             for attempt in range(1, LIST_PAGE_ATTEMPTS + 1):
+                not_taken = False
                 try:
                     async with session.get(
                         f"{base_url}/v1/sandboxes",
                         allow_redirects=False,
-                        params={"page": page, "pageSize": 100},
+                        params={"page": page, "pageSize": 100, **list_filter},
                     ) as response:
                         if 200 <= response.status < 300:
                             return await response.json(content_type=None)
                         failure = f"HTTP {response.status}"
                         retry = response.status in RETRYABLE_LIST_STATUSES or response.status >= 500
+                        not_taken = response.status in FILTER_NOT_TAKEN_STATUSES
                 except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as error:
                     failure, retry = str(error) or type(error).__name__, True
+                if not_taken and list_filter and page == 1:
+                    # The first page of a listing shows whether the service takes the filter.
+                    print(
+                        f"OpenSandbox list request with a metadata filter failed -> {failure}; "
+                        "listing every sandbox the access key sees instead",
+                        file=sys.stderr,
+                    )
+                    list_filter.clear()
+                    return await list_page(page)
                 if not retry or attempt == LIST_PAGE_ATTEMPTS:
                     break
                 await asyncio.sleep(LIST_PAGE_RETRY_SECONDS * attempt)

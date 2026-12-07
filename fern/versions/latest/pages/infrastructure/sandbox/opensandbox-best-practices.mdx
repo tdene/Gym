@@ -232,10 +232,12 @@ Things to know:
     --run-id <run-id> --user <user> --reap
   ```
 
-  The tool asks again, three times at most, for a list page that fails with 408, 425, 429, a 5xx status
-  or a transport error. If the page still fails, it deletes the sandboxes it did list and reads the
-  listing again. A listing that is still incomplete at the end is reported, and the exit status is 1:
-  run the tool again.
+  The tool asks the service for the run's and the user's sandboxes only, through the list API's metadata
+  filter, and still checks each listed sandbox itself. A service that does not take the filter (it answers
+  the first page of a listing with 400 or 422) is listed without it from then on. The tool asks again, three
+  times at most, for a list page that fails with 408, 425, 429, a 5xx status or a transport error. If the
+  page still fails, it deletes the sandboxes it did list and reads the listing again. A listing that is
+  still incomplete at the end is reported, and the exit status is 1: run the tool again.
 
 - **No `apt-get` per sandbox.** A tool install per rollout is 10–40 s of network time times
   thousands of rollouts, plus a failure point. Bake tools into the image; mount the agent binary
